@@ -8,21 +8,48 @@ int run_cmd(char *const argv[]) {
   // Flush our buffered output first so it stays ordered with the child's
   // output when stdout is a pipe or log file (e.g. `upgrade | tee log`)
   fflush(NULL);
+
+  // Ignore SIGINT/SIGQUIT in the parent while the foreground child runs so
+  // Ctrl+C lets pacman/yay clean up db.lck and lets upgrade exit via atexit.
+  struct sigaction sa_ign, old_int, old_quit;
+  memset(&sa_ign, 0, sizeof(sa_ign));
+  sa_ign.sa_handler = SIG_IGN;
+  sigemptyset(&sa_ign.sa_mask);
+  int have_int = (sigaction(SIGINT, &sa_ign, &old_int) == 0);
+  int have_quit = (sigaction(SIGQUIT, &sa_ign, &old_quit) == 0);
+
   pid_t pid = fork();
   if (pid < 0) {
     perror("fork");
+    if (have_int)
+      sigaction(SIGINT, &old_int, NULL);
+    if (have_quit)
+      sigaction(SIGQUIT, &old_quit, NULL);
     return -1;
   }
   if (pid == 0) {
+    if (have_int)
+      sigaction(SIGINT, &old_int, NULL);
+    if (have_quit)
+      sigaction(SIGQUIT, &old_quit, NULL);
     execvp(argv[0], argv);
     perror(argv[0]);
     _exit(127);
   }
   int status;
+  int wait_err = 0;
   while (waitpid(pid, &status, 0) < 0) {
-    if (errno != EINTR)
-      return -1;
+    if (errno != EINTR) {
+      wait_err = 1;
+      break;
+    }
   }
+  if (have_int)
+    sigaction(SIGINT, &old_int, NULL);
+  if (have_quit)
+    sigaction(SIGQUIT, &old_quit, NULL);
+  if (wait_err)
+    return -1;
   if (WIFSIGNALED(status) &&
       (WTERMSIG(status) == SIGINT || WTERMSIG(status) == SIGTERM))
     return -2;
@@ -62,8 +89,9 @@ ssize_t capture_cmd_output(char *const argv[], char *buf, size_t buf_sz,
     dup2(pfd[1], STDOUT_FILENO);
     if (pfd[1] > STDOUT_FILENO)
       close(pfd[1]);
-    int devnull = open("/dev/null", O_WRONLY);
+    int devnull = open("/dev/null", O_RDWR);
     if (devnull >= 0) {
+      dup2(devnull, STDIN_FILENO);
       dup2(devnull, STDERR_FILENO);
       if (devnull > STDERR_FILENO)
         close(devnull);
@@ -119,7 +147,8 @@ int have_cmd(const char *name) {
       memcpy(buf, p, len);
       buf[len] = '/';
       memcpy(buf + len + 1, name, name_len + 1);
-      if (access(buf, X_OK) == 0)
+      struct stat st;
+      if (stat(buf, &st) == 0 && S_ISREG(st.st_mode) && access(buf, X_OK) == 0)
         return 1;
     }
     if (!colon)
@@ -156,7 +185,9 @@ size_t print_capped_lines(const char *text, size_t max_lines) {
         printf("    %.*s\n", len > 170 ? 170 : (int)len, p);
       total++;
     }
-    p = nl ? nl + 1 : p + (len ? len : 1);
+    if (!nl)
+      break;
+    p = nl + 1;
   }
   if (total > max_lines)
     printf("    ... and %zu more\n", total - max_lines);
@@ -344,8 +375,15 @@ int cmp_cstr_ptr(const void *a, const void *b) {
 // libcurl write callback: appends incoming HTTP response chunks into a
 // null-terminated mem_buf on the heap.
 size_t write_cb(void *contents, size_t size, size_t nmemb, void *userp) {
+  if (nmemb != 0 && size > SIZE_MAX / nmemb)
+    return 0;
   size_t realsize = size * nmemb;
   struct mem_buf *mem = (struct mem_buf *)userp;
+
+  // Cap single HTTP response at 16 MiB to guard against runaway feeds
+  if (realsize > 16U * 1024U * 1024U ||
+      mem->size > 16U * 1024U * 1024U - realsize)
+    return 0;
 
   char *ptr = realloc(mem->data, mem->size + realsize + 1);
   if (!ptr)
@@ -364,7 +402,8 @@ static pid_t g_sudo_keepalive = -1;
 void stop_sudo_keepalive(void) {
   if (g_sudo_keepalive > 0) {
     kill(g_sudo_keepalive, SIGTERM);
-    waitpid(g_sudo_keepalive, NULL, 0);
+    while (waitpid(g_sudo_keepalive, NULL, 0) < 0 && errno == EINTR)
+      ;
     g_sudo_keepalive = -1;
   }
 }
@@ -372,15 +411,24 @@ void stop_sudo_keepalive(void) {
 // Obtains sudo rights once for the whole run: reuses a still-valid sudo
 // timestamp if there is one, otherwise sudo prompts the user for their
 // password a single time. A background child then refreshes the timestamp
-// every 60 s, so yay/paru/makepkg, pacman, flatpak, snap and paccache never
-// re-prompt mid-run (long AUR builds easily exceed sudo's 5 min default).
+// every 50 s, so yay/paru/makepkg, pacman, flatpak, snap and cache cleanup
+// never re-prompt mid-run (long AUR builds easily exceed sudo's 5 min default).
 // The password is handled entirely by sudo; upgrade never sees or stores it.
 int acquire_sudo(void) {
-  printf(CLR_CYAN "\n:: Requesting sudo privileges (asked at most once per "
-                  "run)...\n" CLR_RESET);
-  char *const sudo_validate[] = {"sudo", "-v", NULL};
-  if (run_cmd(sudo_validate) != 0)
-    return -1;
+  int rc = -1;
+  char dummy[64];
+  char *const sudo_check[] = {"sudo", "-n", "-v", NULL};
+  capture_cmd_output(sudo_check, dummy, sizeof(dummy), &rc);
+  if (rc != 0) {
+    printf(CLR_CYAN "\n:: Requesting sudo privileges (asked at most once per "
+                    "run)...\n" CLR_RESET);
+    char *const sudo_validate[] = {"sudo", "-v", NULL};
+    if (run_cmd(sudo_validate) != 0)
+      return -1;
+  }
+
+  if (g_sudo_keepalive > 0)
+    return 0;
 
   pid_t parent = getpid();
   fflush(NULL);
@@ -405,7 +453,7 @@ int acquire_sudo(void) {
 
     char *const sudo_refresh[] = {"sudo", "-n", "-v", NULL};
     for (;;) {
-      sleep(60);
+      sleep(50);
       if (getppid() != parent || run_cmd(sudo_refresh) != 0)
         _exit(0);
     }

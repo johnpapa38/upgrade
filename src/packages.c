@@ -204,7 +204,18 @@ void check_rebuilds(const char *aur_helper, int check_only) {
            pkg, aur_helper, pkg);
   }
   if (failed == 0) {
-    printf(CLR_GREEN "[✓] Rebuilt all flagged AUR package(s).\n" CLR_RESET);
+    char vbuf[8192];
+    int vrc = -1;
+    char *const vcmd[] = {"checkrebuild", "-v", NULL};
+    ssize_t vn = capture_cmd_output(vcmd, vbuf, sizeof(vbuf), &vrc);
+    if (vn > 0 && vbuf[strspn(vbuf, " \t\r\n")] != '\0') {
+      printf(CLR_YELLOW
+             "[!] Still flagged after rebuilding (likely missing runtime "
+             "depends in PKGBUILD or prebuilt binary):\n" CLR_RESET);
+      print_capped_lines(vbuf, 20);
+    } else {
+      printf(CLR_GREEN "[✓] Rebuilt all flagged AUR package(s).\n" CLR_RESET);
+    }
   } else {
     printf(CLR_YELLOW "[!] %zu AUR package(s) still need manual rebuild or "
                       "removal.\n" CLR_RESET,

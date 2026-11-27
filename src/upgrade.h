@@ -100,11 +100,14 @@ void stop_sudo_keepalive(void);
 // ---- telemetry.c ------------------------------------------------------------
 int check_pacman_lock(int check_only);
 void check_pacman_keyring(void);
+int check_network_online(void);
 void check_mirrorlist_health(int check_only);
+int refresh_mirrors_if_needed(int force);
 void run_alpm_telemetry(int check_only, int has_aur_helper,
                         int *keyring_needs_update);
 
 // ---- cache.c ----------------------------------------------------------------
+void get_pacman_cache_dir(char *out, size_t out_sz);
 void sweep_orphans(const char *aur_helper);
 void clean_pacman_cache(void);
 void clean_aur_cache(void);
@@ -112,7 +115,7 @@ void clean_systemd_journal(int check_only);
 
 // ---- packages.c -------------------------------------------------------------
 void check_package_database(void);
-void check_dkms_status(void);
+void check_dkms_status(int check_only);
 void check_arch_audit(void);
 size_t parse_checkrebuild_foreign(const char *buf, struct str_vec *out);
 void check_rebuilds(const char *aur_helper, int check_only);
@@ -125,6 +128,7 @@ void check_shadowed_paths(void);
 void pre_upgrade_snapshot(int check_only);
 
 // ---- systemd_health.c -------------------------------------------------------
+void reload_systemd_daemons(void);
 void check_systemd_health(void);
 void check_boot_coredumps(void);
 void check_boot_performance(void);

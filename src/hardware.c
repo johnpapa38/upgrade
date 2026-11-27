@@ -978,8 +978,7 @@ static void check_fs_raid_battery(int check_only) {
   }
 
   // 5. Check fstrim.timer when non-rotational disks exist without `discard`
-  if (check_only && access("/run/systemd/system", F_OK) == 0 &&
-      have_cmd("systemctl")) {
+  if (access("/run/systemd/system", F_OK) == 0 && have_cmd("systemctl")) {
     int has_ssd = 0;
     DIR *bd = opendir("/sys/block");
     if (bd) {
@@ -1013,15 +1012,31 @@ static void check_fs_raid_battery(int check_only) {
     }
 
     if (has_ssd && !has_discard) {
-      char dummy[64];
+      char state[64];
       int trc = -1;
-      char *const tcmd[] = {"systemctl", "is-enabled", "--quiet",
-                            "fstrim.timer", NULL};
-      capture_cmd_output(tcmd, dummy, sizeof(dummy), &trc);
-      if (trc != 0) {
-        printf(CLR_MAGENTA "[i] SSD detected without fstrim.timer enabled "
-                           "(enable with `sudo systemctl enable --now "
-                           "fstrim.timer`).\n" CLR_RESET);
+      char *const tcmd[] = {"systemctl", "is-enabled", "fstrim.timer", NULL};
+      capture_cmd_output(tcmd, state, sizeof(state), &trc);
+      if (trc != 0 && strncmp(state, "masked", 6) != 0) {
+        if (check_only) {
+          printf(CLR_MAGENTA "[i] SSD detected without fstrim.timer enabled "
+                             "(enabled automatically on 'up').\n" CLR_RESET);
+        } else {
+          int erc = -1;
+          if (geteuid() == 0) {
+            char *const ecmd[] = {"systemctl", "enable", "--now",
+                                  "fstrim.timer", NULL};
+            capture_cmd_output(ecmd, state, sizeof(state), &erc);
+          } else {
+            char *const ecmd[] = {"sudo",    "-n",          "systemctl",
+                                  "enable",  "--now",       "fstrim.timer",
+                                  NULL};
+            capture_cmd_output(ecmd, state, sizeof(state), &erc);
+          }
+          if (erc == 0) {
+            printf(CLR_GREEN "[✓] Enabled weekly SSD TRIM (fstrim.timer).\n"
+                             CLR_RESET);
+          }
+        }
       }
     }
   }

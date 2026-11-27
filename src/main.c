@@ -9,9 +9,35 @@ static void usage(const char *prog) {
          prog);
 }
 
-static void run_cleanup_stage(const char *aur_helper, const char *self_exe,
-                              ssize_t self_len, int has_flatpak, int *step,
-                              int total_steps) {
+// Runs `sudo <self_exe> <flag>`. Returns 0 on success, -2 on SIGINT/SIGTERM,
+// or -1 if self_exe is unavailable or sudo failed.
+static int run_self_as_root(const char *self_exe, ssize_t self_len,
+                            const char *flag) {
+  if (self_len <= 0 || (size_t)self_len >= PATH_MAX - 1 ||
+      access(self_exe, X_OK) != 0)
+    return -1;
+  char *const argv[] = {"sudo", (char *)self_exe, (char *)flag, NULL};
+  return run_cmd(argv);
+}
+
+// Runs a package manager transaction, refreshing archlinux-keyring once and
+// retrying if the first attempt failed without leaving a pacman lock behind.
+static int run_pkg_tx(char *const cmd[], char *const up_kr[],
+                      int keyring_needs_update) {
+  int rc = run_cmd(cmd);
+  if (rc == -1 && !keyring_needs_update &&
+      access("/var/lib/pacman/db.lck", F_OK) != 0) {
+    printf(CLR_YELLOW "\n:: Refreshing keyring and retrying...\n" CLR_RESET);
+    if (run_cmd(up_kr) == -2)
+      return -2;
+    rc = run_cmd(cmd);
+  }
+  return rc;
+}
+
+static int run_cleanup_stage(const char *aur_helper, const char *self_exe,
+                             ssize_t self_len, int has_flatpak, int *step,
+                             int total_steps) {
   print_step(step, total_steps, "Sweeping orphaned dependencies...");
   sweep_orphans(aur_helper);
 
@@ -20,14 +46,10 @@ static void run_cleanup_stage(const char *aur_helper, const char *self_exe,
                  ? "Cleaning caches (pacman/AUR, journal & Flatpak)..."
                  : "Cleaning caches (pacman/AUR & systemd journal)...");
 
-  if (self_len > 0) {
-    char *const sudo_cache[] = {"sudo", (char *)self_exe, "--clean-cache",
-                                NULL};
-    if (run_cmd(sudo_cache) != 0) {
-      clean_pacman_cache();
-      clean_systemd_journal(0);
-    }
-  } else {
+  int cache_rc = run_self_as_root(self_exe, self_len, "--clean-cache");
+  if (cache_rc == -2)
+    return -2;
+  if (cache_rc != 0) {
     clean_pacman_cache();
     clean_systemd_journal(0);
   }
@@ -37,9 +59,10 @@ static void run_cleanup_stage(const char *aur_helper, const char *self_exe,
                                 "--system", "--unused", "-y", NULL};
     char *const fp_usr_cln[] = {"flatpak", "uninstall", "--user", "--unused",
                                 "-y", NULL};
-    run_cmd(fp_sys_cln);
-    run_cmd(fp_usr_cln);
+    if (run_cmd(fp_sys_cln) == -2 || run_cmd(fp_usr_cln) == -2)
+      return -2;
   }
+  return 0;
 }
 
 int main(int argc, char *argv[]) {
@@ -107,8 +130,10 @@ int main(int argc, char *argv[]) {
 
   char self_exe[PATH_MAX];
   ssize_t self_len = readlink("/proc/self/exe", self_exe, sizeof(self_exe) - 1);
-  if (self_len > 0)
+  if (self_len > 0 && (size_t)self_len < sizeof(self_exe) - 1)
     self_exe[self_len] = '\0';
+  else
+    self_len = -1;
 
   int stale_lock = 0;
   if (!check_only) {
@@ -117,6 +142,8 @@ int main(int argc, char *argv[]) {
       return EXIT_FAILURE;
     if (lock_rc == -2)
       stale_lock = 1;
+    if (check_network_online() != 0)
+      return EXIT_FAILURE;
   }
 
   int keyring_needs_update = 0;
@@ -133,7 +160,7 @@ int main(int argc, char *argv[]) {
       check_snap_updates();
     pre_upgrade_snapshot(1);
     check_package_database();
-    check_dkms_status();
+    check_dkms_status(1);
     check_arch_audit();
     check_rebuilds(aur_helper, 1);
     check_firmware_updates();
@@ -155,8 +182,13 @@ int main(int argc, char *argv[]) {
   printf("\n");
   check_pacman_keyring();
   check_mirrorlist_health(0);
+  char cache_dir[PATH_MAX];
+  get_pacman_cache_dir(cache_dir, sizeof(cache_dir));
+  struct stat root_st, cache_st;
+  int same_fs = (stat("/", &root_st) == 0 && stat(cache_dir, &cache_st) == 0 &&
+                 root_st.st_dev == cache_st.st_dev);
   if (check_disk_space("/", MIN_FREE_GIB) != 0 ||
-      check_disk_space("/var/cache/pacman/pkg", MIN_FREE_GIB) != 0 ||
+      (!same_fs && check_disk_space(cache_dir, MIN_FREE_GIB) != 0) ||
       check_boot_mounts(0) != 0) {
     return EXIT_FAILURE;
   }
@@ -184,6 +216,10 @@ int main(int argc, char *argv[]) {
     }
   }
 
+  int mirrors_rc = refresh_mirrors_if_needed(0);
+  if (mirrors_rc == -2)
+    return EXIT_FAILURE;
+
   pre_upgrade_snapshot(0);
 
   off_t log_start_off = get_pacman_log_offset();
@@ -198,7 +234,8 @@ int main(int argc, char *argv[]) {
   if (keyring_needs_update) {
     printf(CLR_CYAN "\n:: Refreshing archlinux-keyring before main "
                     "transaction...\n" CLR_RESET);
-    run_cmd(up_kr);
+    if (run_cmd(up_kr) == -2)
+      return EXIT_FAILURE;
   }
 
   // `--ask=4` (ALPM_QUESTION_CONFLICT_PKG) lets pacman/yay/paru swap replaced
@@ -216,13 +253,7 @@ int main(int argc, char *argv[]) {
   if (aur_helper) {
     print_step(&step, total_steps,
                "Synchronizing & upgrading packages (Repo + AUR)...");
-    tx_rc = run_cmd(up_aur);
-    if (tx_rc == -1 && !keyring_needs_update &&
-        access("/var/lib/pacman/db.lck", F_OK) != 0) {
-      printf(CLR_YELLOW "\n:: Refreshing keyring and retrying...\n" CLR_RESET);
-      run_cmd(up_kr);
-      tx_rc = run_cmd(up_aur);
-    }
+    tx_rc = run_pkg_tx(up_aur, up_kr, keyring_needs_update);
     if (tx_rc == -1 && access("/var/lib/pacman/db.lck", F_OK) != 0) {
       printf(CLR_YELLOW "\n:: AUR upgrade failed — updating official system "
                         "packages...\n" CLR_RESET);
@@ -230,13 +261,7 @@ int main(int argc, char *argv[]) {
     }
   } else {
     print_step(&step, total_steps, "Synchronizing & upgrading system packages...");
-    tx_rc = run_cmd(up_pacman);
-    if (tx_rc == -1 && !keyring_needs_update &&
-        access("/var/lib/pacman/db.lck", F_OK) != 0) {
-      printf(CLR_YELLOW "\n:: Refreshing keyring and retrying...\n" CLR_RESET);
-      run_cmd(up_kr);
-      tx_rc = run_cmd(up_pacman);
-    }
+    tx_rc = run_pkg_tx(up_pacman, up_kr, keyring_needs_update);
   }
   if (tx_rc != 0) {
     fprintf(stderr, CLR_RED ":: Upgrade failed.\n" CLR_RESET);
@@ -245,7 +270,11 @@ int main(int argc, char *argv[]) {
 
   if (has_flatpak) {
     print_step(&step, total_steps, "Updating Flatpak apps & runtimes...");
-    if (run_cmd(fp_sys_up) != 0 || run_cmd(fp_usr_up) != 0)
+    int sys_rc = run_cmd(fp_sys_up);
+    int usr_rc = run_cmd(fp_usr_up);
+    if (sys_rc == -2 || usr_rc == -2)
+      return EXIT_FAILURE;
+    if (sys_rc != 0 || usr_rc != 0)
       fprintf(stderr,
               CLR_YELLOW ":: Warning: Flatpak update reported errors.\n"
                          CLR_RESET);
@@ -253,7 +282,10 @@ int main(int argc, char *argv[]) {
 
   if (has_snap) {
     print_step(&step, total_steps, "Refreshing Snap packages...");
-    if (run_cmd(snap_up) != 0)
+    int snap_rc = run_cmd(snap_up);
+    if (snap_rc == -2)
+      return EXIT_FAILURE;
+    if (snap_rc != 0)
       fprintf(stderr,
               CLR_YELLOW ":: Warning: snap refresh reported errors.\n"
                          CLR_RESET);
@@ -261,23 +293,25 @@ int main(int argc, char *argv[]) {
 
   print_step(&step, total_steps, "Verifying package database & rebuilds...");
   check_package_database();
-  check_dkms_status();
+  check_dkms_status(0);
   check_rebuilds(aur_helper, 0);
   check_arch_audit();
   check_firmware_updates();
 
-  run_cleanup_stage(aur_helper, self_exe, self_len, has_flatpak, &step,
-                    total_steps);
+  if (run_cleanup_stage(aur_helper, self_exe, self_len, has_flatpak, &step,
+                        total_steps) == -2) {
+    return EXIT_FAILURE;
+  }
+
+  reload_systemd_daemons();
 
   print_step(&step, total_steps,
              "Scanning for unmerged .pacnew / .pacsave & shadowed paths...");
-  if (self_len > 0) {
-    char *const sudo_pacnew[] = {"sudo", self_exe, "--scan-pacnew", NULL};
-    if (run_cmd(sudo_pacnew) != 0)
-      (void)scan_pacnew_files();
-  } else {
+  int pacnew_rc = run_self_as_root(self_exe, self_len, "--scan-pacnew");
+  if (pacnew_rc == -2)
+    return EXIT_FAILURE;
+  if (pacnew_rc != 0)
     (void)scan_pacnew_files();
-  }
   check_shadowed_paths();
 
   print_step(&step, total_steps,
@@ -289,21 +323,17 @@ int main(int argc, char *argv[]) {
 
   print_sys_summary();
 
-  if (self_len > 0) {
-    char *const sudo_boot[] = {"sudo", self_exe, "--boot-check", NULL};
-    if (run_cmd(sudo_boot) != 0)
-      check_boot_integrity();
-  } else {
+  int boot_rc = run_self_as_root(self_exe, self_len, "--boot-check");
+  if (boot_rc == -2)
+    return EXIT_FAILURE;
+  if (boot_rc != 0)
     check_boot_integrity();
-  }
   check_kernel_reboot();
 
-  int scanned_as_root = 0;
-  if (self_len > 0) {
-    char *const sudo_scan[] = {"sudo", self_exe, "--stale-libs", NULL};
-    scanned_as_root = (run_cmd(sudo_scan) == 0);
-  }
-  if (!scanned_as_root)
+  int stale_rc = run_self_as_root(self_exe, self_len, "--stale-libs");
+  if (stale_rc == -2)
+    return EXIT_FAILURE;
+  if (stale_rc != 0)
     check_stale_libs();
 
   struct tx_summary tx = {0};

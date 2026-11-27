@@ -76,35 +76,102 @@ void check_pacman_keyring(void) {
   }
 }
 
-// Audits /etc/pacman.d/mirrorlist (active servers, age, unmerged .pacnew)
-// and local sync DB freshness in check mode.
-void check_mirrorlist_health(int check_only) {
-  if (access("/etc/pacman.d/mirrorlist.pacnew", F_OK) == 0) {
-    printf(CLR_YELLOW "[!] /etc/pacman.d/mirrorlist.pacnew exists — merge "
-                      "updated mirrors with `upgrade --pacnew` or pacdiff.\n"
-                      CLR_RESET);
+// Fast connectivity check before starting a full upgrade so offline runs fail
+// cleanly in one line instead of dumping dozens of mirror errors.
+int check_network_online(void) {
+  static const char *const probes[2] = {"https://archlinux.org",
+                                        "https://geo.mirror.pkgbuild.com"};
+  curl_global_init(CURL_GLOBAL_DEFAULT);
+  CURL *curl = curl_easy_init();
+  if (!curl) {
+    curl_global_cleanup();
+    return 0;
   }
+
+  curl_easy_setopt(curl, CURLOPT_CONNECT_ONLY, 1L);
+  curl_easy_setopt(curl, CURLOPT_TIMEOUT, 4L);
+  curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 4L);
+  curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
+
+  int online = 0;
+  for (int i = 0; i < 2; i++) {
+    curl_easy_setopt(curl, CURLOPT_URL, probes[i]);
+    if (curl_easy_perform(curl) == CURLE_OK) {
+      online = 1;
+      break;
+    }
+  }
+
+  curl_easy_cleanup(curl);
+  curl_global_cleanup();
+
+  if (!online) {
+    fprintf(stderr,
+            CLR_RED "[!] No internet connection detected — connect to Wi-Fi "
+                    "or Ethernet and run 'up' again.\n" CLR_RESET);
+    return -1;
+  }
+  return 0;
+}
+
+// Inspects /etc/pacman.d/mirrorlist, returning 0 on success or -1 (with
+// `open_err` set to errno) if unreadable.
+static int inspect_mirrorlist(size_t *active_out, long *age_days_out,
+                              int *has_pacnew_out, int *open_err) {
+  *active_out = 0;
+  *age_days_out = -1;
+  *has_pacnew_out = (access("/etc/pacman.d/mirrorlist.pacnew", F_OK) == 0);
+  if (open_err)
+    *open_err = 0;
 
   FILE *fp = fopen("/etc/pacman.d/mirrorlist", "r");
   if (!fp) {
-    if (errno != EACCES) {
-      printf(CLR_YELLOW "[!] Cannot open /etc/pacman.d/mirrorlist: %s\n"
-                        CLR_RESET,
-             strerror(errno));
-    }
-    return;
+    if (open_err)
+      *open_err = errno;
+    return -1;
   }
 
-  size_t active_servers = 0;
   char line[1024];
   while (fgets(line, sizeof(line), fp)) {
     char *p = line;
     while (*p == ' ' || *p == '\t')
       p++;
     if (strncmp(p, "Server", 6) == 0 && conf_value(p) != NULL)
-      active_servers++;
+      (*active_out)++;
   }
   fclose(fp);
+
+  struct stat st;
+  if (stat("/etc/pacman.d/mirrorlist", &st) == 0) {
+    time_t now = time(NULL);
+    *age_days_out =
+        (now > st.st_mtime) ? (long)((now - st.st_mtime) / 86400) : 0;
+  }
+  return 0;
+}
+
+// Audits /etc/pacman.d/mirrorlist (active servers, age, unmerged .pacnew)
+// and local sync DB freshness in check mode.
+void check_mirrorlist_health(int check_only) {
+  size_t active_servers = 0;
+  long age_days = -1;
+  int has_pacnew = 0, open_err = 0;
+  int ok = inspect_mirrorlist(&active_servers, &age_days, &has_pacnew,
+                              &open_err);
+
+  if (check_only && has_pacnew) {
+    printf(CLR_YELLOW "[!] /etc/pacman.d/mirrorlist.pacnew exists "
+                      "(mirrors refresh automatically on 'up').\n" CLR_RESET);
+  }
+
+  if (ok != 0) {
+    if (open_err != EACCES) {
+      printf(CLR_YELLOW "[!] Cannot open /etc/pacman.d/mirrorlist: %s\n"
+                        CLR_RESET,
+             strerror(open_err));
+    }
+    return;
+  }
 
   if (active_servers == 0) {
     printf(CLR_RED "[!] Mirrorlist: 0 active 'Server =' entries in "
@@ -112,20 +179,15 @@ void check_mirrorlist_health(int check_only) {
     return;
   }
 
-  struct stat st;
-  if (stat("/etc/pacman.d/mirrorlist", &st) == 0) {
-    time_t now = time(NULL);
-    long age_days = (now > st.st_mtime) ? (long)((now - st.st_mtime) / 86400) : 0;
-    if (age_days > 45) {
+  if (age_days >= 0) {
+    if (age_days > 30) {
       printf(CLR_MAGENTA "[i] Mirrorlist: %zu active server(s), last updated "
                          "%ld day(s) ago%s.\n" CLR_RESET,
              active_servers, age_days,
-             have_cmd("reflector")
-                 ? " (refresh with reflector)"
-                 : " (check archlinux.org/mirrorlist)");
+             have_cmd("reflector") ? " (refreshed automatically on 'up')" : "");
     } else if (check_only) {
       printf(CLR_GREEN "[✓] Mirrorlist: %zu active server(s) (updated %ld "
-                       "day(s) ago).\n" CLR_RESET,
+                        "day(s) ago).\n" CLR_RESET,
              active_servers, age_days);
     }
   }
@@ -159,6 +221,66 @@ void check_mirrorlist_health(int check_only) {
       }
     }
   }
+}
+
+// Automatically refreshes /etc/pacman.d/mirrorlist via `reflector` (when
+// installed) if `force` is set, 0 servers are active, mirrorlist is >30 days
+// old, or mirrorlist.pacnew is waiting. Returns 1 if refreshed, 0 otherwise,
+// or -2 if interrupted by signal.
+int refresh_mirrors_if_needed(int force) {
+  if (!have_cmd("reflector"))
+    return 0;
+
+  size_t active_servers = 0;
+  long age_days = 0;
+  int has_pacnew = 0;
+  inspect_mirrorlist(&active_servers, &age_days, &has_pacnew, NULL);
+
+  if (!force && active_servers > 0 && age_days <= 30 && !has_pacnew)
+    return 0;
+
+  printf(CLR_CYAN ":: Refreshing Arch mirrors via reflector (fastest HTTPS "
+                  "servers)...\n" CLR_RESET);
+  if (access("/etc/pacman.d/mirrorlist", F_OK) == 0) {
+    char *const bak_cmd[] = {"sudo",
+                             "cp",
+                             "-f",
+                             "/etc/pacman.d/mirrorlist",
+                             "/etc/pacman.d/mirrorlist.bak",
+                             NULL};
+    run_cmd(bak_cmd);
+  }
+  char *const cmd[] = {"sudo",
+                       "reflector",
+                       "--protocol",
+                       "https",
+                       "--latest",
+                       "15",
+                       "--sort",
+                       "rate",
+                       "--connection-timeout",
+                       "5",
+                       "--download-timeout",
+                       "5",
+                       "--save",
+                       "/etc/pacman.d/mirrorlist",
+                       NULL};
+  int rrc = run_cmd(cmd);
+  if (rrc == 0) {
+    if (has_pacnew) {
+      char *const rm_pac[] = {"sudo", "rm", "-f",
+                              "/etc/pacman.d/mirrorlist.pacnew", NULL};
+      run_cmd(rm_pac);
+    }
+    printf(CLR_GREEN "[✓] Updated /etc/pacman.d/mirrorlist with fastest HTTPS "
+                     "mirrors (previous saved to mirrorlist.bak).\n" CLR_RESET);
+    return 1;
+  }
+  if (rrc == -2)
+    return -2;
+  printf(CLR_YELLOW "[!] reflector could not refresh mirrors — keeping current "
+                    "mirrorlist.\n" CLR_RESET);
+  return 0;
 }
 
 // Queries the AUR RPC v5 multi-info endpoint for all foreign packages.

@@ -201,6 +201,34 @@ static int parse_cached_pkg(const char *fname, struct cached_pkg *out) {
   return 0;
 }
 
+// Reads the configured CacheDir from /etc/pacman.conf, defaulting to
+// /var/cache/pacman/pkg.
+void get_pacman_cache_dir(char *out, size_t out_sz) {
+  snprintf(out, out_sz, "/var/cache/pacman/pkg");
+  FILE *cf = fopen("/etc/pacman.conf", "r");
+  if (!cf)
+    return;
+
+  char line[512];
+  while (fgets(line, sizeof(line), cf)) {
+    char *p = line;
+    while (*p == ' ' || *p == '\t')
+      p++;
+    if (strncmp(p, "CacheDir", 8) == 0 &&
+        (p[8] == ' ' || p[8] == '\t' || p[8] == '=')) {
+      char *v = conf_value(p);
+      if (v) {
+        size_t len = strlen(v);
+        while (len > 1 && v[len - 1] == '/')
+          v[--len] = '\0';
+        snprintf(out, out_sz, "%s", v);
+        break;
+      }
+    }
+  }
+  fclose(cf);
+}
+
 // Native replacement for `paccache -rk2` + `paccache -ruk0` + Pacman 7 stale
 // sandbox cleanup. Keeps the newest 2 versions of installed packages and drops
 // all cached archives for uninstalled packages.
@@ -212,27 +240,8 @@ void clean_pacman_cache(void) {
     return;
   }
 
-  char cachedir[PATH_MAX] = "/var/cache/pacman/pkg";
-  FILE *cf = fopen("/etc/pacman.conf", "r");
-  if (cf) {
-    char line[512];
-    while (fgets(line, sizeof(line), cf)) {
-      char *p = line;
-      while (*p == ' ' || *p == '\t')
-        p++;
-      if (strncmp(p, "CacheDir", 8) == 0) {
-        char *v = conf_value(p);
-        if (v) {
-          size_t len = strlen(v);
-          while (len > 1 && v[len - 1] == '/')
-            v[--len] = '\0';
-          snprintf(cachedir, sizeof(cachedir), "%s", v);
-          break;
-        }
-      }
-    }
-    fclose(cf);
-  }
+  char cachedir[PATH_MAX];
+  get_pacman_cache_dir(cachedir, sizeof(cachedir));
 
   size_t dl_dirs = 0;
   unsigned long long freed_bytes = 0;

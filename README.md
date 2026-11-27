@@ -18,11 +18,14 @@ One command to keep an Arch Linux system fully up to date: official repos, AUR, 
   - Keeps the login fresh in the background, so long AUR builds never stop to ask again.
   - The password is handled entirely by `sudo`; `upgrade` never sees or stores it.
 - **Upgrades everything smoothly**
-  - Clears stale `/var/lib/pacman/db.lck` automatically if its owning process is gone
+  - Checks internet connectivity and clears stale `/var/lib/pacman/db.lck` automatically if its owning process is gone
+  - Refreshes `/etc/pacman.d/mirrorlist` via `reflector` (saving a `.bak` backup) when mirrors are missing, `.pacnew`, or older than 30 days
   - Runs fully unattended once `sudo` is entered (`--noconfirm --ask=4` for pacman/yay/paru, `-y` for Flatpak) and automatically refreshes keys or falls back to repo updates if an AUR build blocks
   - Updates Flatpak (system and user installations) and Snap automatically
 - **Cleans up & repairs natively**
-  - Rebuilds outdated foreign/AUR packages automatically when `checkrebuild` (`rebuild-detector`) flags broken shared-library links, and automatically removes any broken AUR package that fails to rebuild
+  - Rebuilds outdated foreign/AUR packages automatically when `checkrebuild` (`rebuild-detector`) flags broken shared-library links (and reports any that fail to rebuild)
+  - Runs `dkms autoinstall` automatically during upgrades if any DKMS module is unbuilt
+  - Reloads system and `--user` systemd daemon units after package updates and enables `fstrim.timer` on SSDs (unless masked)
   - Removes orphaned dependencies directly via `libalpm`
   - Trims both the pacman cache and `~/.cache/yay` / `~/.cache/paru/clone` built `.pkg.tar*` archives (keeps the last 2 versions of installed packages, drops cached tarballs for uninstalled packages, sweeps leftover `download-*` sandbox folders, and leaves `PKGBUILD`s / git clones untouched)
   - Audits and vacuums `/var/log/journal` when it exceeds `500 MiB`
@@ -122,7 +125,7 @@ Steps for tools you don't have installed are skipped silently.
 
 ## Notes
 
-- **100% automatic once `sudo` is entered:** `up` passes `--noconfirm --ask=4` (`ALPM_QUESTION_CONFLICT_PKG`) to pacman/yay/paru and `-y` to Flatpak so replacements happen automatically without prompting. If an update fails due to keys or a flaky AUR build, `up` refreshes `archlinux-keyring` and falls back to upgrading official packages cleanly; broken AUR packages that fail `checkrebuild` are automatically removed. Read the [Arch news](https://archlinux.org/news/) (checked automatically before upgrading) if an advisory appears.
+- **100% automatic once `sudo` is entered:** `up` passes `--noconfirm --ask=4` (`ALPM_QUESTION_CONFLICT_PKG`) to pacman/yay/paru and `-y` to Flatpak so replacements happen automatically without prompting. If an update fails due to keys or a flaky AUR build, `up` refreshes `archlinux-keyring` and falls back to upgrading official packages cleanly; AUR packages flagged by `checkrebuild` are rebuilt automatically (and reported if manual intervention is needed). Read the [Arch news](https://archlinux.org/news/) (checked automatically before upgrading) if an advisory appears.
 - **No signature checks in the report:** the copies of the databases used by `-c` and the pre-upgrade report aren't signature-checked, because root's keyring can't be used without root. They are only used for displaying updates. The real upgrade runs pacman as root with full signature checks.
 - **Privacy:** the AUR check sends the names of your foreign (non-repo) packages to `aur.archlinux.org`.
 - **Logging:** output stays in the correct order when piped, e.g. `upgrade | tee ~/upgrade.log`.

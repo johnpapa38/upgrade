@@ -29,20 +29,8 @@ void check_package_database(void) {
   }
 }
 
-// Audits registered DKMS kernel module builds (when `dkms` is installed).
-// Pacman hooks do not fail the transaction when a DKMS module fails to build
-// against a newly installed kernel, so verifying `: installed` catches broken
-// out-of-tree drivers before rebooting.
-void check_dkms_status(void) {
-  if (!have_cmd("dkms"))
-    return;
-
-  char buf[8192];
-  int rc = -1;
-  if (capture_cmd_output((char *const[]){"dkms", "status", NULL}, buf,
-                         sizeof(buf), &rc) < 0)
-    return;
-
+static void count_dkms_lines(const char *buf, size_t *total_out,
+                             size_t *broken_out) {
   size_t total = 0, broken = 0;
   const char *p = buf;
   while (*p != '\0') {
@@ -50,7 +38,6 @@ void check_dkms_status(void) {
     size_t len = nl ? (size_t)(nl - p) : strlen(p);
     if (len > 0) {
       total++;
-      // Check whether this line reports `: installed`
       int ok = 0;
       for (size_t i = 0; i + 11 <= len; i++) {
         if (memcmp(p + i, ": installed", 11) == 0) {
@@ -65,9 +52,43 @@ void check_dkms_status(void) {
       break;
     p = nl + 1;
   }
+  *total_out = total;
+  *broken_out = broken;
+}
 
+// Audits registered DKMS kernel module builds (when `dkms` is installed) and,
+// during full upgrades (`!check_only`), runs `dkms autoinstall` automatically
+// if any module is unbuilt for an installed kernel.
+void check_dkms_status(int check_only) {
+  if (!have_cmd("dkms"))
+    return;
+
+  char buf[8192];
+  int rc = -1;
+  if (capture_cmd_output((char *const[]){"dkms", "status", NULL}, buf,
+                         sizeof(buf), &rc) < 0)
+    return;
+
+  size_t total = 0, broken = 0;
+  count_dkms_lines(buf, &total, &broken);
   if (total == 0 && rc == 0)
     return;
+
+  if ((rc != 0 || broken > 0) && !check_only) {
+    printf(CLR_YELLOW "[!] Incomplete DKMS module build(s) detected — running "
+                      "dkms autoinstall...\n" CLR_RESET);
+    int arc = (geteuid() == 0)
+                  ? run_cmd((char *const[]){"dkms", "autoinstall", NULL})
+                  : run_cmd((char *const[]){"sudo", "dkms", "autoinstall",
+                                            NULL});
+    if (arc == -2)
+      return;
+    if (arc == 0 &&
+        capture_cmd_output((char *const[]){"dkms", "status", NULL}, buf,
+                           sizeof(buf), &rc) >= 0) {
+      count_dkms_lines(buf, &total, &broken);
+    }
+  }
 
   if (rc != 0 || broken > 0) {
     printf(CLR_YELLOW "[!] Incomplete or broken DKMS kernel module builds:\n"
@@ -163,7 +184,7 @@ void check_rebuilds(const char *aur_helper, int check_only) {
   printf(CLR_YELLOW "[!] %zu AUR package(s) need a rebuild — rebuilding "
                     "automatically...\n" CLR_RESET,
          foreign_pkgs.count);
-  size_t failed = 0, removed = 0;
+  size_t failed = 0;
   for (size_t i = 0; i < foreign_pkgs.count; i++) {
     char *pkg = foreign_pkgs.items[i];
     printf(CLR_CYAN ":: Rebuilding '%s'...\n" CLR_RESET, pkg);
@@ -178,26 +199,16 @@ void check_rebuilds(const char *aur_helper, int check_only) {
     }
 
     failed++;
-    printf(CLR_YELLOW "[!] '%s' failed to rebuild — removing so it does not "
-                      "block your system...\n" CLR_RESET,
-           pkg);
-    char *const rm_cmd[] = {(char *)aur_helper, "-Rns", "--noconfirm", pkg,
-                            NULL};
-    if (run_cmd(rm_cmd) == 0) {
-      removed++;
-      printf(CLR_GREEN "[✓] Removed broken AUR package '%s'.\n" CLR_RESET,
-             pkg);
-    } else {
-      printf(CLR_YELLOW "[!] Could not remove '%s' automatically (other "
-                        "packages may depend on it).\n" CLR_RESET,
-             pkg);
-    }
+    printf(CLR_YELLOW "[!] '%s' failed to rebuild — inspect or remove "
+                      "manually with `%s -Rns %s`.\n" CLR_RESET,
+           pkg, aur_helper, pkg);
   }
   if (failed == 0) {
     printf(CLR_GREEN "[✓] Rebuilt all flagged AUR package(s).\n" CLR_RESET);
-  } else if (removed == failed) {
-    printf(CLR_GREEN "[✓] Rebuilt or removed all broken AUR package(s).\n"
-                     CLR_RESET);
+  } else {
+    printf(CLR_YELLOW "[!] %zu AUR package(s) still need manual rebuild or "
+                      "removal.\n" CLR_RESET,
+           failed);
   }
   str_vec_free(&foreign_pkgs);
 }

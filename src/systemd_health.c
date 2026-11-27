@@ -249,6 +249,29 @@ static void trace_systemd_units(const char *list_buf, int is_user) {
   }
 }
 
+// Quietly reloads system and per-user systemd manager configurations after
+// package upgrades/removals so updated unit files take effect immediately.
+void reload_systemd_daemons(void) {
+  if (access("/run/systemd/system", F_OK) != 0 || !have_cmd("systemctl"))
+    return;
+
+  char dummy[128];
+  int rc = -1;
+  if (geteuid() == 0) {
+    char *const sys_cmd[] = {"systemctl", "daemon-reload", NULL};
+    capture_cmd_output(sys_cmd, dummy, sizeof(dummy), &rc);
+  } else {
+    char *const sys_cmd[] = {"sudo", "-n", "systemctl", "daemon-reload", NULL};
+    capture_cmd_output(sys_cmd, dummy, sizeof(dummy), &rc);
+  }
+
+  const char *xdg = getenv("XDG_RUNTIME_DIR");
+  if (xdg && *xdg != '\0') {
+    char *const usr_cmd[] = {"systemctl", "--user", "daemon-reload", NULL};
+    capture_cmd_output(usr_cmd, dummy, sizeof(dummy), &rc);
+  }
+}
+
 // Checks both system-wide and per-user systemd managers for failed units AND
 // crash-looping (`activating / auto-restart`) units, printing a root-cause
 // trace and actionable fix command for each unhealthy service.

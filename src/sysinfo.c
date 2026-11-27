@@ -107,11 +107,12 @@ void check_stale_libs(void) {
   struct dirent *ent;
   int stale_count = 0;
   pid_t self = getpid();
+  pid_t parent = getppid();
   char seen_comms[64][64];
   int seen_count = 0;
 
-  // Our own name, so the parent upgrade (started before the upgrade and thus
-  // possibly mapping now-deleted libcurl/libalpm) isn't reported.
+  // Our own name, so the parent `up`/`upgrade` (started before the upgrade and
+  // thus possibly mapping now-deleted libcurl/libalpm) isn't reported.
   char self_comm[64] = "";
   FILE *sf = fopen("/proc/self/comm", "r");
   if (sf) {
@@ -119,13 +120,15 @@ void check_stale_libs(void) {
       self_comm[strcspn(self_comm, "\n")] = '\0';
     fclose(sf);
   }
+  int is_upgrade_self =
+      (strcmp(self_comm, "upgrade") == 0 || strcmp(self_comm, "up") == 0);
 
   while ((ent = readdir(proc)) != NULL) {
     if (!isdigit((unsigned char)ent->d_name[0]))
       continue;
 
     pid_t pid = (pid_t)atoi(ent->d_name);
-    if (pid <= 0 || pid == self)
+    if (pid <= 0 || pid == self || pid == parent)
       continue;
 
     char deleted_lib[256] = "";
@@ -180,7 +183,10 @@ void check_stale_libs(void) {
 
       // Deduplicate by process comm name so multi-process apps (e.g. browsers)
       // only appear once in the output
-      int already_seen = (self_comm[0] != '\0' && strcmp(comm, self_comm) == 0);
+      int already_seen =
+          (self_comm[0] != '\0' && strcmp(comm, self_comm) == 0) ||
+          (is_upgrade_self &&
+           (strcmp(comm, "upgrade") == 0 || strcmp(comm, "up") == 0));
       for (int i = 0; i < seen_count; i++) {
         if (strcmp(seen_comms[i], comm) == 0) {
           already_seen = 1;

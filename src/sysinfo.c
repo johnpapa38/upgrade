@@ -355,7 +355,8 @@ static int run_cancellable_countdown(int seconds, const char *action_desc) {
       }
       if (prc > 0 && (pf.revents & POLLIN)) {
         char ch[16];
-        (void)read(STDIN_FILENO, ch, sizeof(ch));
+        ssize_t r = read(STDIN_FILENO, ch, sizeof(ch));
+        (void)r;
         cancelled = 1;
         break;
       } else if (prc < 0 && errno == EINTR) {

@@ -27,7 +27,7 @@ optdepends=(
 provides=('upgrade')
 conflicts=('upgrade' 'up')
 source=("$pkgname-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz")
-sha256sums=('7aafa122643b5a554c06158497f6ee0dfc2bbfb23a5c3d014c6ae950c14f81da')
+sha256sums=('1d34300020d35d7b9f43ef835ec62b8fc9a070a69b729ca07b8baa31ab3fef0f')
 
 build() {
   cd "upgrade-$pkgver"

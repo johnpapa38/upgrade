@@ -1,6 +1,7 @@
 # Build output
 /upgrade
 /test_upgrade
+/test_upgrade_cli
 *.o
 
 # Editor / tooling

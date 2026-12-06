@@ -1,0 +1,141 @@
+.TH UPGRADE 1 "2026-12-06" "upgrade 3.3.0" "User Commands"
+.SH NAME
+upgrade, up \- zero-prompt Arch Linux system updater and health auditor
+.SH SYNOPSIS
+.B upgrade
+.RI [ OPTIONS ]
+.br
+.B up
+.RI [ OPTIONS ]
+.SH DESCRIPTION
+.B upgrade
+(also installed via the
+.B up
+symlink) synchronizes and upgrades official Arch Linux repositories, AUR packages
+(via
+.B yay
+or
+.BR paru ),
+Flatpak applications and runtimes (system and user), and Snap packages.
+Afterward it verifies database consistency, rebuilds flagged foreign packages,
+runs DKMS/boot integrity checks, trims caches and journals, and prints a
+system and hardware health summary.
+.PP
+Run as a normal user (never as root or with
+.BR sudo ).
+Privileged steps acquire and refresh
+.B sudo
+automatically after prompting at most once.
+.SH OPTIONS
+.TP
+.BR \-c ", " \-\-check
+Read-only preview of pending repo, AUR, Flatpak, and Snap updates, Arch Linux
+News, and system/hardware health checks. Uses a private sync database under
+.I ${TMPDIR:-/tmp}/upgrade-db-$UID
+without modifying system databases.
+.TP
+.BR \-y ", " \-\-yes
+Skip interactive confirmation prompts (Arch Linux News advisories, critically
+low discharging battery, and large orphan sets). Does not enable unattended
+reboots on its own unless
+.B \-\-reboot
+is also configured.
+.TP
+.BR \-r ", " \-\-reboot [ =\fIMODE\fR ]
+Control post-upgrade reboot behavior when a reboot is required or recommended
+and all safety gates (boot integrity, DKMS, package database, no active lock)
+pass.
+.I MODE
+may be
+.B ask
+(default on interactive TTY: single-key prompt offering reboot, soft-reboot, or
+scheduled reboot),
+.B auto
+(auto-reboot with cancellable countdown when the running kernel was replaced),
+.B recommended
+(auto-reboot or soft-reboot on kernel or core package/service updates),
+.B soft
+(auto
+.B systemctl soft-reboot
+for userspace-only core updates, upgrading to full reboot for kernel/firmware),
+.B schedule
+or
+.BI + MIN
+(schedule via
+.BR shutdown (8),
+cancellable with
+.BR \-\-cancel\-reboot ),
+or
+.B never
+(report only).
+.TP
+.B \-\-no\-reboot
+Equivalent to
+.BR \-\-reboot=never .
+.TP
+.BI \-\-reboot\-delay= SECS
+Countdown duration in seconds (0\-300, default 15) before an automatic reboot.
+.TP
+.B \-\-cancel\-reboot
+Cancel a previously scheduled reboot via
+.BR "shutdown \-c" .
+.TP
+.BR \-\-firmware ", " \-\-no\-firmware
+Refresh and apply pending LVFS firmware updates via
+.B fwupdmgr
+(requires AC power).
+.TP
+.B \-\-refresh\-mirrors
+Force mirrorlist refresh via
+.B reflector
+(honoring
+.I /etc/xdg/reflector/reflector.conf
+when present).
+.TP
+.BR \-\-restart\-services ", " \-\-no\-restart\-services
+Automatically restart safe background systemd services holding deleted
+libraries after an upgrade (default: on). Never restarts D-Bus, logind, display
+managers, network/SSH, desktop/audio, or container/VM daemons.
+.TP
+.BR \-\-no\-aur ", " \-\-no\-flatpak ", " \-\-no\-snap ", " \-\-no\-orphans ", " \-\-no\-clean ", " \-\-no\-snapshot ", " \-\-no\-mirrors ", " \-\-no\-notify
+Selectively disable individual upgrade, maintenance, or notification stages.
+.TP
+.BI \-\-color= MODE
+Control ANSI color output:
+.BR auto " (default; honors " NO_COLOR " and disables color when stdout is not a TTY),"
+.BR always ", or " never .
+.TP
+.BR \-v ", " \-\-version
+Print version information and exit.
+.TP
+.BR \-h ", " \-\-help
+Print usage information and exit.
+.SH FILES
+.TP
+.IR /etc/upgrade.conf ", " ~/.config/upgrade.conf
+Optional key = value configuration files (e.g.
+.BR "reboot = auto" ,
+.BR "reboot_delay = 10" ,
+.BR "keep_cache = 2" ,
+.BR "journal_cap_mib = 500" ,
+.BR "restart_services = yes" ,
+.BR "firmware = yes" ).
+CLI flags always override config file settings.
+.TP
+.I /etc/pacman.conf
+Used to discover repositories, IgnorePkg/IgnoreGroup, and CacheDir.
+.TP
+.I /etc/pacman.d/mirrorlist.bak
+Backup written before
+.B reflector
+refreshes an outdated or empty mirrorlist.
+.TP
+.I ~/.local/state/upgrade/unfixable-rebuilds
+Tracks foreign packages that remained flagged by
+.B checkrebuild
+immediately after a rebuild so identical broken versions are not rebuilt on
+every run.
+.SH SEE ALSO
+.BR pacman (8),
+.BR checkrebuild (1),
+.BR snapper (8)

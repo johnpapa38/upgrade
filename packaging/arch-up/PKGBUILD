@@ -1,6 +1,6 @@
 # Maintainer: johnpapa38 <johnpapa38@users.noreply.github.com>
 pkgname=arch-up
-pkgver=3.2.0
+pkgver=3.3.0
 pkgrel=1
 pkgdesc="Zero-prompt Arch updater (repos, AUR, Flatpak, Snap, cleanup & health) via 'up'"
 arch=('x86_64' 'aarch64')
@@ -12,12 +12,17 @@ optdepends=(
   'paru: alternative AUR helper'
   'flatpak: Flatpak updates and unused runtime cleanup'
   'snapd: Snap package updates'
+  'reflector: automatic pacman mirrorlist refresh'
+  'dkms: automatic DKMS kernel module rebuild checks'
+  'btrfs-progs: Btrfs device I/O and corruption checks'
   'smartmontools: NVMe and SATA SMART disk health checks'
   'dmidecode: DIMM memory inventory checks'
   'rebuild-detector: automatic AUR rebuild detection'
   'arch-audit: CVE vulnerability audit'
-  'fwupd: LVFS device firmware update checks'
+  'fwupd: LVFS device firmware update checks and --firmware updates'
   'snapper: pre-upgrade Btrfs rollback snapshots'
+  'timeshift: pre-upgrade system snapshots'
+  'libnotify: desktop completion notifications via notify-send'
 )
 provides=('upgrade')
 conflicts=('upgrade' 'up')

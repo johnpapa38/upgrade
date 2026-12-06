@@ -1,7 +1,7 @@
 #ifndef UPGRADE_H
 #define UPGRADE_H
 
-#define _DEFAULT_SOURCE
+#define _GNU_SOURCE
 #include <alpm.h>
 #include <alpm_list.h>
 #include <ctype.h>
@@ -9,7 +9,9 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <glob.h>
 #include <limits.h>
+#include <poll.h>
 #include <pwd.h>
 #include <signal.h>
 #include <stdint.h>
@@ -23,10 +25,11 @@
 #include <sys/types.h>
 #include <sys/utsname.h>
 #include <sys/wait.h>
+#include <termios.h>
 #include <time.h>
 #include <unistd.h>
 
-#define UPGRADE_VERSION "3.2.0"
+#define UPGRADE_VERSION "3.3.0"
 
 // ANSI escape sequences for terminal color output
 #define CLR_CYAN "\033[1;36m"
@@ -70,8 +73,86 @@ struct tx_summary {
   char notable[256];
 };
 
+// Parsed disk SMART attributes (ATA & NVMe)
+struct smart_info {
+  int seen;   // Any recognisable SMART output at all
+  int health; // 1 = PASSED/OK, 0 = FAILED, -1 = unknown
+  int wear_left;
+  long long realloc_ct, pending, uncorr, crc, poh, media_err, temp;
+  long long pct_used, spare, spare_thr, crit_warn;
+};
+
+enum color_mode { COLOR_AUTO = 0, COLOR_ALWAYS, COLOR_NEVER };
+
+enum reboot_mode {
+  REBOOT_MODE_ASK = 0,
+  REBOOT_MODE_AUTO,
+  REBOOT_MODE_RECOMMENDED,
+  REBOOT_MODE_SOFT,
+  REBOOT_MODE_SCHEDULE,
+  REBOOT_MODE_NEVER
+};
+
+enum reboot_level {
+  REBOOT_NONE = 0,
+  REBOOT_RECOMMENDED,
+  REBOOT_REQUIRED
+};
+
+struct reboot_status {
+  enum reboot_level level;
+  int kernel_updated;
+  int needs_full_reboot;
+  int core_pkgs_count;
+  int sensitive_units_count;
+  int fw_pending;
+  char running_kernel[128];
+  char reasons[512];
+};
+
+struct stale_summary {
+  size_t total;
+  size_t sensitive_core;
+  struct str_vec safe_sys_units;
+  struct str_vec safe_usr_units;
+};
+
+struct upgrade_cfg {
+  enum color_mode color;
+  enum reboot_mode reboot;
+  int reboot_delay;
+  int reboot_schedule_min;
+  int keep_cache_versions;
+  int journal_cap_mib;
+  double min_free_gib;
+  int skip_aur;
+  int skip_flatpak;
+  int skip_snap;
+  int skip_clean;
+  int skip_orphans;
+  int skip_snapshot;
+  int skip_mirrors;
+  int force_mirrors;
+  int restart_services;
+  int apply_firmware;
+  int notify;
+};
+
 // ---- util.c -----------------------------------------------------------------
+void cfg_init_defaults(struct upgrade_cfg *cfg);
+void parse_config_buf(const char *buf, struct upgrade_cfg *cfg);
+void load_user_config(struct upgrade_cfg *cfg);
+int parse_reboot_mode_arg(const char *val, struct upgrade_cfg *cfg);
+void setup_color_output(enum color_mode mode);
+void start_sleep_inhibitor(void);
+void stop_sleep_inhibitor(void);
+void notify_desktop(const char *title, const char *body, int urgent);
+time_t read_boot_time(void);
+
+int run_cmd_status(char *const argv[], int *exit_code);
 int run_cmd(char *const argv[]);
+ssize_t capture_cmd_output_timeout(char *const argv[], char *buf, size_t buf_sz,
+                                   int *exit_code, int timeout_sec);
 ssize_t capture_cmd_output(char *const argv[], char *buf, size_t buf_sz,
                            int *exit_code);
 int have_cmd(const char *name);
@@ -85,6 +166,8 @@ const char *skip_tokens(const char *s, int n);
 int parse_first_int(const char *s, long long *out);
 const char *line_after(const char *line, const char *key);
 int read_small_file(const char *path, char *buf, size_t sz);
+const char *find_json_field(const char *start, const char *end,
+                            const char *key);
 int extract_json_str(const char *start, const char *end, const char *key,
                      char *out, size_t out_sz);
 int parse_pacman_log_ts(const char *line, time_t *out);
@@ -98,49 +181,77 @@ int acquire_sudo(void);
 void stop_sudo_keepalive(void);
 
 // ---- telemetry.c ------------------------------------------------------------
+int find_active_pkg_manager(char *comm_out, size_t comm_sz, pid_t *pid_out);
 int check_pacman_lock(int check_only);
 void check_pacman_keyring(void);
 int check_network_online(void);
 void check_mirrorlist_health(int check_only);
 int refresh_mirrors_if_needed(int force);
+int detect_pending_keyrings(struct str_vec *out);
+time_t parse_rfc2822_date(const char *s);
+int extract_xml_tag(const char *start, const char *end, const char *open_tag,
+                    const char *close_tag, char *out, size_t out_sz);
 void run_alpm_telemetry(int check_only, int has_aur_helper,
-                        int *keyring_needs_update);
+                        struct str_vec *keyrings_out, size_t *fresh_news_out);
 
 // ---- cache.c ----------------------------------------------------------------
+void parse_pacman_cache_dir_buf(const char *buf, char *out, size_t out_sz);
 void get_pacman_cache_dir(char *out, size_t out_sz);
-void sweep_orphans(const char *aur_helper);
-void clean_pacman_cache(void);
-void clean_aur_cache(void);
-void clean_systemd_journal(int check_only);
+int sweep_orphans(int assume_yes);
+int clean_pacman_cache(int keep_versions);
+void clean_aur_cache(int keep_versions);
+void clean_systemd_journal(int check_only, int cap_mib);
 
 // ---- packages.c -------------------------------------------------------------
-void check_package_database(void);
-void check_dkms_status(int check_only);
+int check_package_database(void);
+int check_dkms_status(int check_only);
 void check_arch_audit(void);
 size_t parse_checkrebuild_foreign(const char *buf, struct str_vec *out);
+int parse_checkrebuild_missing_for_pkg(const char *vbuf, const char *pkg,
+                                       char *out, size_t out_sz);
 void check_rebuilds(const char *aur_helper, int check_only);
-void check_firmware_updates(void);
+int count_fwupd_pending_json(const char *json);
+int check_firmware_updates(void);
+int apply_firmware_updates(void);
 void check_flatpak_updates(void);
 void check_snap_updates(void);
-void check_boot_integrity(void);
+int uki_name_matches_kernel(const char *fname, const char *pkgbase,
+                            const char *kver);
+int check_boot_integrity(int check_only);
+int check_bootloader_health(int check_only);
 size_t scan_pacnew_files(void);
 void check_shadowed_paths(void);
 void pre_upgrade_snapshot(int check_only);
 
 // ---- systemd_health.c -------------------------------------------------------
 void reload_systemd_daemons(void);
-void check_systemd_health(void);
+int check_systemd_health(void);
 void check_boot_coredumps(void);
 void check_boot_performance(void);
 
 // ---- hardware.c -------------------------------------------------------------
 int check_disk_space(const char *path, double min_gib);
 int check_boot_mounts(int check_only);
+int is_on_ac_power(void);
+int check_battery_preflight(int check_only, int assume_yes);
+void parse_smart_output(const char *buf, struct smart_info *si);
 void check_hardware_health(int check_only);
 
 // ---- sysinfo.c --------------------------------------------------------------
+int is_core_reboot_pkg(const char *pkg, int *needs_full_out);
+void assess_reboot_status(struct reboot_status *out, int sensitive_core_stale,
+                          int fw_pending);
+void print_reboot_status(const struct reboot_status *st);
 void check_kernel_reboot(void);
+int handle_reboot_control(const struct reboot_status *st,
+                          const struct upgrade_cfg *cfg, int safety_ok);
+int cancel_scheduled_reboot(void);
+int parse_cgroup_unit(const char *cgroup_buf, char *unit_out, size_t unit_sz,
+                      int *is_user_out);
+void check_stale_libs_detailed(struct stale_summary *out);
 void check_stale_libs(void);
+void restart_safe_stale_services(const struct stale_summary *st);
+void restart_safe_user_stale_services(void);
 void print_sys_summary(void);
 off_t get_pacman_log_offset(void);
 void parse_pacman_log_delta_buf(const char *buf, struct tx_summary *out);

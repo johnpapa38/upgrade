@@ -140,7 +140,13 @@ static void trace_systemd_units(const char *list_buf, int is_user) {
           char *const jcmd[] = {"journalctl", "-b", "-u",         unit,
                                 "-n",         "12", "-o",         "cat",
                                 "--no-pager", NULL};
-          capture_cmd_output(jcmd, jbuf, sizeof(jbuf), &jrc);
+          ssize_t jn = capture_cmd_output(jcmd, jbuf, sizeof(jbuf), &jrc);
+          if ((jn <= 0 || jrc != 0) && geteuid() != 0) {
+            char *const sjcmd[] = {"sudo",       "-n", "journalctl", "-b",
+                                   "-u",         unit, "-n",         "12",
+                                   "-o",         "cat", "--no-pager", NULL};
+            capture_cmd_output(sjcmd, jbuf, sizeof(jbuf), &jrc);
+          }
         }
 
         const char *jp = jbuf;
@@ -272,12 +278,27 @@ void reload_systemd_daemons(void) {
   }
 }
 
+static int count_nonempty_lines(const char *s) {
+  int n = 0;
+  for (const char *p = s; *p != '\0';) {
+    const char *nl = strchr(p, '\n');
+    size_t len = nl ? (size_t)(nl - p) : strlen(p);
+    if (len > 0 && strspn(p, " \t\r") < len)
+      n++;
+    if (!nl)
+      break;
+    p = nl + 1;
+  }
+  return n;
+}
+
 // Checks both system-wide and per-user systemd managers for failed units AND
 // crash-looping (`activating / auto-restart`) units, printing a root-cause
 // trace and actionable fix command for each unhealthy service.
-void check_systemd_health(void) {
+// Returns 0 if healthy, >0 count of unhealthy units.
+int check_systemd_health(void) {
   if (access("/run/systemd/system", F_OK) != 0 || !have_cmd("systemctl"))
-    return;
+    return 0;
 
   char *const sys_units[] = {
       "systemctl",  "list-units", "--state=failed,auto-restart",
@@ -285,14 +306,14 @@ void check_systemd_health(void) {
       NULL};
   char buf[8192];
   int rc = 0;
-  int healthy = 1;
+  int unhealthy = 0;
 
   if (capture_cmd_output(sys_units, buf, sizeof(buf), &rc) > 0 &&
       buf[strspn(buf, " \t\r\n")] != '\0') {
     printf(CLR_YELLOW "[!] Failed or crash-looping system systemd units:\n"
                       CLR_RESET);
     trace_systemd_units(buf, 0);
-    healthy = 0;
+    unhealthy += count_nonempty_lines(buf);
   }
 
   const char *xdg = getenv("XDG_RUNTIME_DIR");
@@ -310,14 +331,15 @@ void check_systemd_health(void) {
       printf(CLR_YELLOW "[!] Failed or crash-looping user systemd units:\n"
                         CLR_RESET);
       trace_systemd_units(buf, 1);
-      healthy = 0;
+      unhealthy += count_nonempty_lines(buf);
     }
   }
 
-  if (healthy) {
+  if (unhealthy == 0) {
     printf(CLR_GREEN "[✓] All systemd system & user services healthy.\n"
                      CLR_RESET);
   }
+  return unhealthy;
 }
 
 static const char *sig_short_name(int sig) {
@@ -348,24 +370,38 @@ void check_boot_coredumps(void) {
   if (access("/run/systemd/system", F_OK) != 0 || !have_cmd("coredumpctl"))
     return;
 
-  struct sysinfo si;
-  if (sysinfo(&si) != 0)
+  time_t boot_t = read_boot_time();
+  if (boot_t <= 0)
     return;
-  long long boot_ts = (long long)time(NULL) - (long long)si.uptime;
-  if (boot_ts <= 0)
-    return;
+  long long boot_ts = (long long)boot_t;
 
   char since_arg[64];
   snprintf(since_arg, sizeof(since_arg), "--since=@%lld", boot_ts);
 
-  char buf[32768];
+  const size_t cap = 131072;
+  char *buf = malloc(cap);
+  if (!buf)
+    return;
   int rc = -1;
   char *const cmd[] = {"coredumpctl", "list",         since_arg,
                        "--json=short", "--no-pager", NULL};
-  if (capture_cmd_output(cmd, buf, sizeof(buf), &rc) <= 0 || rc != 0 ||
-      buf[0] != '[') {
+  ssize_t n = capture_cmd_output_timeout(cmd, buf, cap, &rc, 15);
+  if ((n < 0 || rc > 1) && geteuid() != 0) {
+    char *const scmd[] = {"sudo",       "-n",          "coredumpctl",
+                          "list",       since_arg,     "--json=short",
+                          "--no-pager", NULL};
+    n = capture_cmd_output_timeout(scmd, buf, cap, &rc, 15);
+  }
+  if (n < 0 || rc > 1) {
+    printf(CLR_MAGENTA "[i] Coredump audit skipped (insufficient permissions "
+                       "or coredumpctl error).\n" CLR_RESET);
+    free(buf);
+    return;
+  }
+  if (n == 0 || rc != 0 || buf[0] != '[') {
     printf(CLR_GREEN "[✓] No process coredumps recorded this boot.\n"
                      CLR_RESET);
+    free(buf);
     return;
   }
 
@@ -399,14 +435,14 @@ void check_boot_coredumps(void) {
       depth--;
       if (depth == 0 && obj_start) {
         char exe[256] = "";
-        extract_json_str(obj_start, p, "\"exe\":", exe, sizeof(exe));
+        extract_json_str(obj_start, p, "exe", exe, sizeof(exe));
         int sig = 0, pid = 0;
-        const char *sp = strstr(obj_start, "\"sig\":");
+        const char *sp = find_json_field(obj_start, p, "sig");
         if (sp && sp < p)
-          sig = atoi(sp + 6);
-        const char *pp = strstr(obj_start, "\"pid\":");
+          sig = atoi(sp);
+        const char *pp = find_json_field(obj_start, p, "pid");
         if (pp && pp < p)
-          pid = atoi(pp + 6);
+          pid = atoi(pp);
 
         if (exe[0] != '\0') {
           size_t idx = item_count;
@@ -436,6 +472,7 @@ void check_boot_coredumps(void) {
   if (item_count == 0) {
     printf(CLR_GREEN "[✓] No process coredumps recorded this boot.\n"
                      CLR_RESET);
+    free(buf);
     return;
   }
 
@@ -461,6 +498,7 @@ void check_boot_coredumps(void) {
              items[i].count);
     }
   }
+  free(buf);
 }
 
 static double parse_sa_duration_s(const char *s, const char *end) {

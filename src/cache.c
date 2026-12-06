@@ -2,19 +2,21 @@
 
 // Detects true orphaned dependencies via libalpm (`pacman -Qdtq` equivalent:
 // installed as a dependency and neither required nor optionally required by any
-// package). Skips spawning an external helper altogether when 0 orphans exist.
-void sweep_orphans(const char *aur_helper) {
+// package). Skips spawning pacman altogether when 0 orphans exist, and guards
+// against accidentally wiping large sets (e.g. after removing a meta-package).
+// Returns 0 on completion, -2 if interrupted by signal.
+int sweep_orphans(int assume_yes) {
   alpm_errno_t err;
   alpm_handle_t *handle = alpm_initialize("/", "/var/lib/pacman", &err);
   if (!handle)
-    return;
+    return 0;
 
   alpm_db_t *localdb = alpm_get_localdb(handle);
   size_t cap = 16, count = 0;
   char **orphans = malloc(cap * sizeof(char *));
   if (!orphans) {
     alpm_release(handle);
-    return;
+    return 0;
   }
 
   for (alpm_list_t *i = alpm_db_get_pkgcache(localdb); i != NULL;
@@ -50,7 +52,7 @@ void sweep_orphans(const char *aur_helper) {
   if (count == 0) {
     printf(CLR_GREEN "[✓] No orphaned dependencies.\n" CLR_RESET);
     free(orphans);
-    return;
+    return 0;
   }
 
   printf(CLR_YELLOW "    Found %zu orphaned package(s):" CLR_RESET, count);
@@ -58,31 +60,55 @@ void sweep_orphans(const char *aur_helper) {
     printf(" %s", orphans[i]);
   printf("\n");
 
-  if (aur_helper && strcmp(aur_helper, "yay") == 0) {
-    char *const cmd[] = {"yay", "-Yc", "--noconfirm", NULL};
-    run_cmd(cmd);
-  } else if (aur_helper && strcmp(aur_helper, "paru") == 0) {
-    char *const cmd[] = {"paru", "-c", "--noconfirm", NULL};
-    run_cmd(cmd);
-  } else {
-    char **args = malloc((count + 5) * sizeof(char *));
-    if (args) {
-      size_t n = 0;
-      args[n++] = "sudo";
-      args[n++] = "pacman";
-      args[n++] = "-Rns";
-      args[n++] = "--noconfirm";
+  // Safety guard: removing >25 orphans at once often means a desktop
+  // meta-package was uninstalled; confirm first unless `-y` was given.
+  if (count > 25 && !assume_yes) {
+    if (isatty(STDIN_FILENO)) {
+      printf(CLR_YELLOW
+             "[!] Large orphan set (%zu packages). Remove all of them? "
+             "[y/N]: " CLR_RESET,
+             count);
+      fflush(NULL);
+      char ans[32] = "";
+      if (!fgets(ans, sizeof(ans), stdin) ||
+          (ans[0] != 'y' && ans[0] != 'Y')) {
+        printf("    Skipped orphan removal.\n");
+        for (size_t i = 0; i < count; i++)
+          free(orphans[i]);
+        free(orphans);
+        return 0;
+      }
+    } else {
+      printf(CLR_YELLOW
+             "[!] Large orphan set (%zu packages) in non-interactive mode — "
+             "skipping (pass -y to remove).\n" CLR_RESET,
+             count);
       for (size_t i = 0; i < count; i++)
-        args[n++] = orphans[i];
-      args[n] = NULL;
-      run_cmd(args);
-      free(args);
+        free(orphans[i]);
+      free(orphans);
+      return 0;
     }
+  }
+
+  int rc = 0;
+  char **args = malloc((count + 5) * sizeof(char *));
+  if (args) {
+    size_t n = 0;
+    args[n++] = "sudo";
+    args[n++] = "pacman";
+    args[n++] = "-Rns";
+    args[n++] = "--noconfirm";
+    for (size_t i = 0; i < count; i++)
+      args[n++] = orphans[i];
+    args[n] = NULL;
+    rc = run_cmd(args);
+    free(args);
   }
 
   for (size_t i = 0; i < count; i++)
     free(orphans[i]);
   free(orphans);
+  return (rc == -2) ? -2 : 0;
 }
 
 // Removes leftover `download-XXXXXX` sandbox directories left behind by
@@ -201,6 +227,43 @@ static int parse_cached_pkg(const char *fname, struct cached_pkg *out) {
   return 0;
 }
 
+static int parse_cache_dir_line(char *line, char *out, size_t out_sz) {
+  char *p = line;
+  while (*p == ' ' || *p == '\t')
+    p++;
+  if (strncmp(p, "CacheDir", 8) == 0 &&
+      (p[8] == ' ' || p[8] == '\t' || p[8] == '=')) {
+    char *v = conf_value(p);
+    if (v) {
+      size_t len = strlen(v);
+      while (len > 1 && v[len - 1] == '/')
+        v[--len] = '\0';
+      snprintf(out, out_sz, "%s", v);
+      return 1;
+    }
+  }
+  return 0;
+}
+
+void parse_pacman_cache_dir_buf(const char *buf, char *out, size_t out_sz) {
+  snprintf(out, out_sz, "/var/cache/pacman/pkg");
+  if (!buf)
+    return;
+  const char *p = buf;
+  while (*p != '\0') {
+    const char *nl = strchr(p, '\n');
+    size_t len = nl ? (size_t)(nl - p) : strlen(p);
+    char line[512];
+    snprintf(line, sizeof(line), "%.*s",
+             len >= sizeof(line) ? (int)sizeof(line) - 1 : (int)len, p);
+    if (parse_cache_dir_line(line, out, out_sz))
+      return;
+    if (!nl)
+      break;
+    p = nl + 1;
+  }
+}
+
 // Reads the configured CacheDir from /etc/pacman.conf, defaulting to
 // /var/cache/pacman/pkg.
 void get_pacman_cache_dir(char *out, size_t out_sz) {
@@ -211,33 +274,23 @@ void get_pacman_cache_dir(char *out, size_t out_sz) {
 
   char line[512];
   while (fgets(line, sizeof(line), cf)) {
-    char *p = line;
-    while (*p == ' ' || *p == '\t')
-      p++;
-    if (strncmp(p, "CacheDir", 8) == 0 &&
-        (p[8] == ' ' || p[8] == '\t' || p[8] == '=')) {
-      char *v = conf_value(p);
-      if (v) {
-        size_t len = strlen(v);
-        while (len > 1 && v[len - 1] == '/')
-          v[--len] = '\0';
-        snprintf(out, out_sz, "%s", v);
-        break;
-      }
-    }
+    if (parse_cache_dir_line(line, out, out_sz))
+      break;
   }
   fclose(cf);
 }
 
-// Native replacement for `paccache -rk2` + `paccache -ruk0` + Pacman 7 stale
-// sandbox cleanup. Keeps the newest 2 versions of installed packages and drops
-// all cached archives for uninstalled packages.
-void clean_pacman_cache(void) {
-  const int keep_versions = 2;
+// Native replacement for `paccache -rkN` + `paccache -ruk0` + Pacman 7 stale
+// sandbox cleanup. Keeps the newest `keep_versions` of installed packages and
+// drops all cached archives for uninstalled packages. Returns 0 on success, -1
+// if any unlink failed.
+int clean_pacman_cache(int keep_versions) {
+  if (keep_versions < 0)
+    keep_versions = 2;
   if (access("/var/lib/pacman/db.lck", F_OK) == 0) {
     fprintf(stderr, CLR_YELLOW ":: Skipping cache trim: db.lck is held.\n"
                                CLR_RESET);
-    return;
+    return -1;
   }
 
   char cachedir[PATH_MAX];
@@ -251,13 +304,13 @@ void clean_pacman_cache(void) {
   alpm_errno_t err;
   alpm_handle_t *handle = alpm_initialize("/", "/var/lib/pacman", &err);
   if (!handle)
-    return;
+    return -1;
   alpm_db_t *localdb = alpm_get_localdb(handle);
 
   DIR *d = opendir(cachedir);
   if (!d) {
     alpm_release(handle);
-    return;
+    return -1;
   }
 
   size_t cap = 256, count = 0;
@@ -265,7 +318,7 @@ void clean_pacman_cache(void) {
   if (!items) {
     closedir(d);
     alpm_release(handle);
-    return;
+    return -1;
   }
 
   struct dirent *ent;
@@ -285,7 +338,7 @@ void clean_pacman_cache(void) {
 
   qsort(items, count, sizeof(struct cached_pkg), cmp_cached_pkg);
 
-  size_t removed_pkgs = 0;
+  size_t removed_pkgs = 0, unlink_errors = 0;
   for (size_t i = 0; i < count;) {
     size_t j = i + 1;
     while (j < count && strcmp(items[i].pkgname, items[j].pkgname) == 0)
@@ -299,9 +352,13 @@ void clean_pacman_cache(void) {
       if (snprintf(path, sizeof(path), "%s/%s", cachedir, items[k].filename) <
           (int)sizeof(path)) {
         struct stat st;
-        if (lstat(path, &st) == 0 && unlink(path) == 0) {
-          freed_bytes += (unsigned long long)st.st_size;
-          removed_pkgs++;
+        if (lstat(path, &st) == 0) {
+          if (unlink(path) == 0) {
+            freed_bytes += (unsigned long long)st.st_size;
+            removed_pkgs++;
+          } else {
+            unlink_errors++;
+          }
         }
       }
       char sig[PATH_MAX];
@@ -334,25 +391,32 @@ void clean_pacman_cache(void) {
                        "(freed %.2f MiB).\n" CLR_RESET,
              removed_pkgs, mib);
     }
-  } else {
+  } else if (unlink_errors == 0) {
     printf(CLR_GREEN
            "[✓] Pacman cache already clean (kept last %d version(s)).\n"
            CLR_RESET,
            keep_versions);
+  }
+  if (unlink_errors > 0) {
+    printf(CLR_YELLOW "[!] Pacman cache: failed to remove %zu archive(s) "
+                      "(insufficient permissions or read-only fs).\n" CLR_RESET,
+           unlink_errors);
   }
   if (dl_dirs > 0) {
     printf(CLR_GREEN
            "[✓] Swept %zu leftover pacman download-* temp dir(s).\n" CLR_RESET,
            dl_dirs);
   }
+  return unlink_errors > 0 ? -1 : 0;
 }
 
 // Trims built `.pkg.tar*` archives inside ~/.cache/yay/* and
 // ~/.cache/paru/clone/* using the same retention policy as clean_pacman_cache()
-// (keep newest 2 versions of installed packages, drop uninstalled). Leaves
+// (keep newest `keep_versions` of installed packages, drop uninstalled). Leaves
 // PKGBUILDs, git clones, and source files untouched.
-void clean_aur_cache(void) {
-  const int keep_versions = 2;
+void clean_aur_cache(int keep_versions) {
+  if (keep_versions < 0)
+    keep_versions = 2;
   const char *xdg = getenv("XDG_CACHE_HOME");
   const char *home = getenv("HOME");
   char cache_base[PATH_MAX];
@@ -544,9 +608,10 @@ static unsigned long long sum_dir_bytes(const char *dir, int depth) {
 }
 
 // Audits /var/log/journal disk usage and trims archived systemd journals to
-// 500 MiB during maintenance when they grow beyond that cap.
-void clean_systemd_journal(int check_only) {
-  const int cap_mib = 500;
+// `cap_mib` during maintenance when they grow beyond that cap.
+void clean_systemd_journal(int check_only, int cap_mib) {
+  if (cap_mib <= 0)
+    cap_mib = 500;
   const unsigned long long cap_bytes =
       (unsigned long long)cap_mib * 1024ULL * 1024ULL;
   unsigned long long before = sum_dir_bytes("/var/log/journal", 0);
@@ -565,8 +630,9 @@ void clean_systemd_journal(int check_only) {
 
   if (check_only) {
     printf(CLR_YELLOW "[!] Systemd journal is using %.1f MiB "
-                      "(/var/log/journal; trimmed on upgrade).\n" CLR_RESET,
-           before_mib);
+                      "(/var/log/journal; trimmed to %d MiB on upgrade).\n"
+                      CLR_RESET,
+           before_mib, cap_mib);
     return;
   }
 
@@ -578,11 +644,15 @@ void clean_systemd_journal(int check_only) {
   char out[4096];
   int rc = -1;
   if (geteuid() == 0) {
+    char *const rot[] = {"journalctl", "--rotate", NULL};
+    capture_cmd_output_timeout(rot, out, sizeof(out), &rc, 15);
     char *const cmd[] = {"journalctl", vac_arg, NULL};
-    capture_cmd_output(cmd, out, sizeof(out), &rc);
+    capture_cmd_output_timeout(cmd, out, sizeof(out), &rc, 30);
   } else {
+    char *const rot[] = {"sudo", "-n", "journalctl", "--rotate", NULL};
+    capture_cmd_output_timeout(rot, out, sizeof(out), &rc, 15);
     char *const cmd[] = {"sudo", "-n", "journalctl", vac_arg, NULL};
-    capture_cmd_output(cmd, out, sizeof(out), &rc);
+    capture_cmd_output_timeout(cmd, out, sizeof(out), &rc, 30);
   }
 
   unsigned long long after = sum_dir_bytes("/var/log/journal", 0);
@@ -591,5 +661,13 @@ void clean_systemd_journal(int check_only) {
     printf(CLR_GREEN "[✓] Systemd journal: vacuumed %.1f MiB (now %.1f "
                      "MiB).\n" CLR_RESET,
            freed_mib, (double)after / (1024.0 * 1024.0));
+  } else if (rc != 0) {
+    printf(CLR_YELLOW "[!] Systemd journal: could not vacuum %.1f MiB "
+                      "(journalctl rc=%d).\n" CLR_RESET,
+           before_mib, rc);
+  } else {
+    printf(CLR_GREEN "[✓] Systemd journal: %.1f MiB (active journal files "
+                     "kept).\n" CLR_RESET,
+           (double)after / (1024.0 * 1024.0));
   }
 }

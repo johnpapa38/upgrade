@@ -1,28 +1,100 @@
 #include "upgrade.h"
 
-// Inspects /var/lib/pacman/db.lck. If present, reads the PID from the lockfile
-// and checks /proc/<pid>/comm to distinguish an active package manager from a
-// stale lock left behind by a crash or power loss.
-// Returns 0 if unlocked, -1 if locked.
+// Scans /proc/<pid>/comm for any running package manager / libalpm writer
+// (excluding self, parent, and zombies). Returns 1 if an active writer was
+// found, 0 otherwise.
+int find_active_pkg_manager(char *comm_out, size_t comm_sz, pid_t *pid_out) {
+  static const char *const writers[] = {
+      "pacman",       "yay",         "paru",    "pamac",
+      "pamac-daemon", "pamac-cli",   "pamac-manager", "packagekitd",
+      "pacstrap",     "pikaur",      "trizen",  "aura",
+      "octopi",       "pacman-key",  "checkupdates"};
+  if (comm_out && comm_sz > 0)
+    comm_out[0] = '\0';
+  if (pid_out)
+    *pid_out = 0;
+
+  DIR *proc = opendir("/proc");
+  if (!proc)
+    return 0;
+
+  pid_t self = getpid();
+  pid_t parent = getppid();
+  struct dirent *ent;
+  while ((ent = readdir(proc)) != NULL) {
+    if (!isdigit((unsigned char)ent->d_name[0]))
+      continue;
+    pid_t pid = (pid_t)strtol(ent->d_name, NULL, 10);
+    if (pid <= 0 || pid == self || pid == parent)
+      continue;
+
+    char p[64], comm[64] = "";
+    snprintf(p, sizeof(p), "/proc/%d/comm", (int)pid);
+    if (read_small_file(p, comm, sizeof(comm)) != 0 || comm[0] == '\0')
+      continue;
+
+    int match = 0;
+    for (size_t i = 0; i < sizeof(writers) / sizeof(writers[0]); i++) {
+      if (strcmp(comm, writers[i]) == 0) {
+        match = 1;
+        break;
+      }
+    }
+    if (!match)
+      continue;
+
+    // Ignore defunct/zombie processes
+    snprintf(p, sizeof(p), "/proc/%d/stat", (int)pid);
+    char stat_buf[256] = "";
+    if (read_small_file(p, stat_buf, sizeof(stat_buf)) == 0) {
+      const char *rp = strrchr(stat_buf, ')');
+      if (rp && rp[1] == ' ' && rp[2] == 'Z')
+        continue;
+    }
+
+    if (comm_out && comm_sz > 0)
+      snprintf(comm_out, comm_sz, "%s", comm);
+    if (pid_out)
+      *pid_out = pid;
+    closedir(proc);
+    return 1;
+  }
+  closedir(proc);
+  return 0;
+}
+
+// Inspects /var/lib/pacman/db.lck. Because libalpm creates db.lck as an empty
+// 0-byte file (mode 0000), checks /proc for active package-manager processes
+// (plus any optional PID inside db.lck) to distinguish an active transaction
+// from a stale lock left behind by a crash or power loss.
+// Returns 0 if unlocked, -1 if actively locked (or in check_only mode), or -2
+// if stale and safe to auto-clear during a full upgrade.
 int check_pacman_lock(int check_only) {
   if (access("/var/lib/pacman/db.lck", F_OK) != 0)
     return 0;
 
-  char pid_buf[32] = "";
-  long lock_pid = 0;
-  if (read_small_file("/var/lib/pacman/db.lck", pid_buf, sizeof(pid_buf)) == 0)
-    lock_pid = strtol(pid_buf, NULL, 10);
-
   char comm[64] = "";
-  int alive = 0;
-  if (lock_pid > 0) {
-    char proc_comm[64];
-    snprintf(proc_comm, sizeof(proc_comm), "/proc/%ld/comm", lock_pid);
-    if (read_small_file(proc_comm, comm, sizeof(comm)) == 0) {
-      alive = 1;
-    } else if (kill((pid_t)lock_pid, 0) == 0 || errno == EPERM) {
-      alive = 1;
-      snprintf(comm, sizeof(comm), "process");
+  pid_t active_pid = 0;
+  int alive = find_active_pkg_manager(comm, sizeof(comm), &active_pid);
+
+  // Fallback: if a wrapper wrote a PID into db.lck, check that PID too
+  if (!alive) {
+    char pid_buf[32] = "";
+    long lock_pid = 0;
+    if (read_small_file("/var/lib/pacman/db.lck", pid_buf, sizeof(pid_buf)) ==
+        0)
+      lock_pid = strtol(pid_buf, NULL, 10);
+    if (lock_pid > 0) {
+      char proc_comm[64];
+      snprintf(proc_comm, sizeof(proc_comm), "/proc/%ld/comm", lock_pid);
+      if (read_small_file(proc_comm, comm, sizeof(comm)) == 0) {
+        alive = 1;
+        active_pid = (pid_t)lock_pid;
+      } else if (kill((pid_t)lock_pid, 0) == 0 || errno == EPERM) {
+        alive = 1;
+        active_pid = (pid_t)lock_pid;
+        snprintf(comm, sizeof(comm), "process");
+      }
     }
   }
 
@@ -31,30 +103,22 @@ int check_pacman_lock(int check_only) {
     fprintf(out,
             CLR_RED "[!] Pacman database is locked by active %s (PID %ld).\n"
                     "    Wait for it to finish before upgrading.\n" CLR_RESET,
-            comm[0] ? comm : "process", lock_pid);
-    return -1;
-  } else if (lock_pid > 0) {
-    if (!check_only) {
-      printf(CLR_YELLOW "[!] Stale /var/lib/pacman/db.lck detected (PID %ld is "
-                        "no longer running) — clearing automatically.\n"
-                        CLR_RESET,
-             lock_pid);
-      return -2;
-    }
-    fprintf(out,
-            CLR_RED "[!] Stale /var/lib/pacman/db.lck detected (PID %ld is no "
-                    "longer running).\n"
-                    "    Clear it with: sudo rm -f /var/lib/pacman/db.lck\n"
-                    CLR_RESET,
-            lock_pid);
-    return -1;
-  } else {
-    fprintf(out,
-            CLR_RED "[!] /var/lib/pacman/db.lck exists!\n"
-                    "    If no package manager is running, clear it with: "
-                    "sudo rm -f /var/lib/pacman/db.lck\n" CLR_RESET);
+            comm[0] ? comm : "process", (long)active_pid);
     return -1;
   }
+
+  if (!check_only) {
+    printf(CLR_YELLOW "[!] Stale /var/lib/pacman/db.lck detected (no active "
+                      "package manager found) — will clear automatically.\n"
+                      CLR_RESET);
+    return -2;
+  }
+  fprintf(out,
+          CLR_RED "[!] Stale /var/lib/pacman/db.lck detected (no active "
+                  "package manager found).\n"
+                  "    Clear it with: sudo rm -f /var/lib/pacman/db.lck\n"
+                  CLR_RESET);
+  return -1;
 }
 
 // Verifies that the pacman GnuPG keyring is initialized and populated on disk.
@@ -76,11 +140,51 @@ void check_pacman_keyring(void) {
   }
 }
 
+// Extracts the origin (scheme://host[:port]) of the first active Server line
+// in /etc/pacman.d/mirrorlist so connectivity checks succeed even if
+// archlinux.org itself is temporarily unreachable/DDoS'd.
+static int first_mirror_origin(char *out, size_t out_sz) {
+  out[0] = '\0';
+  FILE *fp = fopen("/etc/pacman.d/mirrorlist", "r");
+  if (!fp)
+    return -1;
+
+  char line[1024];
+  while (fgets(line, sizeof(line), fp)) {
+    char *p = line;
+    while (*p == ' ' || *p == '\t')
+      p++;
+    if (strncmp(p, "Server", 6) == 0 &&
+        (p[6] == ' ' || p[6] == '\t' || p[6] == '=')) {
+      char *v = conf_value(p);
+      if (v && (strncmp(v, "https://", 8) == 0 || strncmp(v, "http://", 7) == 0)) {
+        const char *scheme_end = strstr(v, "://") + 3;
+        const char *slash = strchr(scheme_end, '/');
+        size_t len = slash ? (size_t)(slash - v) : strlen(v);
+        if (len > 0 && len < out_sz) {
+          memcpy(out, v, len);
+          out[len] = '\0';
+          fclose(fp);
+          return 0;
+        }
+      }
+    }
+  }
+  fclose(fp);
+  return -1;
+}
+
 // Fast connectivity check before starting a full upgrade so offline runs fail
 // cleanly in one line instead of dumping dozens of mirror errors.
 int check_network_online(void) {
-  static const char *const probes[2] = {"https://archlinux.org",
-                                        "https://geo.mirror.pkgbuild.com"};
+  char mirror_probe[256] = "";
+  const char *probes[3];
+  int nprobes = 0;
+  if (first_mirror_origin(mirror_probe, sizeof(mirror_probe)) == 0)
+    probes[nprobes++] = mirror_probe;
+  probes[nprobes++] = "https://archlinux.org";
+  probes[nprobes++] = "https://geo.mirror.pkgbuild.com";
+
   curl_global_init(CURL_GLOBAL_DEFAULT);
   CURL *curl = curl_easy_init();
   if (!curl) {
@@ -94,7 +198,7 @@ int check_network_online(void) {
   curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
 
   int online = 0;
-  for (int i = 0; i < 2; i++) {
+  for (int i = 0; i < nprobes; i++) {
     curl_easy_setopt(curl, CURLOPT_URL, probes[i]);
     if (curl_easy_perform(curl) == CURLE_OK) {
       online = 1;
@@ -136,7 +240,8 @@ static int inspect_mirrorlist(size_t *active_out, long *age_days_out,
     char *p = line;
     while (*p == ' ' || *p == '\t')
       p++;
-    if (strncmp(p, "Server", 6) == 0 && conf_value(p) != NULL)
+    if (strncmp(p, "Server", 6) == 0 &&
+        (p[6] == ' ' || p[6] == '\t' || p[6] == '=') && conf_value(p) != NULL)
       (*active_out)++;
   }
   fclose(fp);
@@ -223,24 +328,95 @@ void check_mirrorlist_health(int check_only) {
   }
 }
 
+// Parses whitespace/quote-separated arguments from /etc/xdg/reflector/reflector.conf
+// so user-configured country/age/protocol preferences are preserved.
+static int load_reflector_conf_args(char *storage, size_t storage_sz,
+                                    char *argv_out[], int max_args,
+                                    int *has_save_out) {
+  *has_save_out = 0;
+  FILE *fp = fopen("/etc/xdg/reflector/reflector.conf", "r");
+  if (!fp)
+    return 0;
+
+  int argc = 0;
+  size_t pos = 0;
+  char line[512];
+  while (fgets(line, sizeof(line), fp) && argc < max_args) {
+    char *p = line;
+    while (*p == ' ' || *p == '\t')
+      p++;
+    if (*p == '\0' || *p == '#' || *p == '\n' || *p == '\r')
+      continue;
+
+    while (*p != '\0' && *p != '\n' && *p != '\r' && argc < max_args) {
+      while (*p == ' ' || *p == '\t')
+        p++;
+      if (*p == '\0' || *p == '#' || *p == '\n' || *p == '\r')
+        break;
+
+      char quote = 0;
+      if (*p == '"' || *p == '\'')
+        quote = *p++;
+
+      char *tok_start = storage + pos;
+      while (*p != '\0' && *p != '\n' && *p != '\r') {
+        if (quote) {
+          if (*p == quote) {
+            p++;
+            break;
+          }
+        } else if (*p == ' ' || *p == '\t') {
+          break;
+        }
+        if (pos + 1 < storage_sz)
+          storage[pos++] = *p;
+        p++;
+      }
+      if (pos < storage_sz)
+        storage[pos++] = '\0';
+      else if (storage_sz > 0)
+        storage[storage_sz - 1] = '\0';
+      if (tok_start < storage + storage_sz && tok_start[0] != '\0') {
+        if (strcmp(tok_start, "--save") == 0 ||
+            strncmp(tok_start, "--save=", 7) == 0)
+          *has_save_out = 1;
+        argv_out[argc++] = tok_start;
+      }
+    }
+  }
+  fclose(fp);
+  return argc;
+}
+
 // Automatically refreshes /etc/pacman.d/mirrorlist via `reflector` (when
 // installed) if `force` is set, 0 servers are active, mirrorlist is >30 days
-// old, or mirrorlist.pacnew is waiting. Returns 1 if refreshed, 0 otherwise,
-// or -2 if interrupted by signal.
+// old, or mirrorlist.pacnew is waiting. Honors /etc/xdg/reflector/reflector.conf
+// when present. Returns 1 if refreshed, 0 otherwise, or -2 if interrupted.
 int refresh_mirrors_if_needed(int force) {
   if (!have_cmd("reflector"))
     return 0;
 
   size_t active_servers = 0;
   long age_days = 0;
-  int has_pacnew = 0;
-  inspect_mirrorlist(&active_servers, &age_days, &has_pacnew, NULL);
-
-  if (!force && active_servers > 0 && age_days <= 30 && !has_pacnew)
+  int has_pacnew = 0, open_err = 0;
+  int ok = inspect_mirrorlist(&active_servers, &age_days, &has_pacnew,
+                              &open_err);
+  if (ok != 0 && open_err == EACCES && !force)
     return 0;
 
-  printf(CLR_CYAN ":: Refreshing Arch mirrors via reflector (fastest HTTPS "
-                  "servers)...\n" CLR_RESET);
+  if (!force && ok == 0 && active_servers > 0 && age_days <= 30 && !has_pacnew)
+    return 0;
+
+  char conf_buf[4096];
+  char *conf_args[48];
+  int has_save = 0;
+  int conf_argc = load_reflector_conf_args(conf_buf, sizeof(conf_buf),
+                                           conf_args, 48, &has_save);
+
+  printf(CLR_CYAN ":: Refreshing Arch mirrors via reflector (%s)...\n" CLR_RESET,
+         conf_argc > 0 ? "using /etc/xdg/reflector/reflector.conf"
+                       : "fastest HTTPS servers");
+
   if (access("/etc/pacman.d/mirrorlist", F_OK) == 0) {
     char *const bak_cmd[] = {"sudo",
                              "cp",
@@ -248,32 +424,52 @@ int refresh_mirrors_if_needed(int force) {
                              "/etc/pacman.d/mirrorlist",
                              "/etc/pacman.d/mirrorlist.bak",
                              NULL};
-    run_cmd(bak_cmd);
+    if (run_cmd(bak_cmd) == -2)
+      return -2;
   }
-  char *const cmd[] = {"sudo",
-                       "reflector",
-                       "--protocol",
-                       "https",
-                       "--latest",
-                       "15",
-                       "--sort",
-                       "rate",
-                       "--connection-timeout",
-                       "5",
-                       "--download-timeout",
-                       "5",
-                       "--save",
-                       "/etc/pacman.d/mirrorlist",
-                       NULL};
-  int rrc = run_cmd(cmd);
+
+  int rrc = -1;
+  if (conf_argc > 0) {
+    char *argv[64];
+    int a = 0;
+    argv[a++] = "sudo";
+    argv[a++] = "reflector";
+    for (int i = 0; i < conf_argc && a < 60; i++)
+      argv[a++] = conf_args[i];
+    if (!has_save) {
+      argv[a++] = "--save";
+      argv[a++] = "/etc/pacman.d/mirrorlist";
+    }
+    argv[a] = NULL;
+    rrc = run_cmd(argv);
+  } else {
+    char *const cmd[] = {"sudo",
+                         "reflector",
+                         "--protocol",
+                         "https",
+                         "--latest",
+                         "15",
+                         "--sort",
+                         "rate",
+                         "--connection-timeout",
+                         "5",
+                         "--download-timeout",
+                         "5",
+                         "--save",
+                         "/etc/pacman.d/mirrorlist",
+                         NULL};
+    rrc = run_cmd(cmd);
+  }
+
   if (rrc == 0) {
     if (has_pacnew) {
       char *const rm_pac[] = {"sudo", "rm", "-f",
                               "/etc/pacman.d/mirrorlist.pacnew", NULL};
-      run_cmd(rm_pac);
+      if (run_cmd(rm_pac) == -2)
+        return -2;
     }
-    printf(CLR_GREEN "[✓] Updated /etc/pacman.d/mirrorlist with fastest HTTPS "
-                     "mirrors (previous saved to mirrorlist.bak).\n" CLR_RESET);
+    printf(CLR_GREEN "[✓] Updated /etc/pacman.d/mirrorlist "
+                     "(previous saved to mirrorlist.bak).\n" CLR_RESET);
     return 1;
   }
   if (rrc == -2)
@@ -301,7 +497,7 @@ static size_t audit_aur_packages(CURL *curl, struct foreign_pkg *pkgs,
     return 0;
 
   curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, write_cb);
-  curl_easy_setopt(curl, CURLOPT_USERAGENT, "upgrade-alpm/3.0");
+  curl_easy_setopt(curl, CURLOPT_USERAGENT, "upgrade-alpm/" UPGRADE_VERSION);
   curl_easy_setopt(curl, CURLOPT_ACCEPT_ENCODING, ""); // Enable gzip/deflate
   curl_easy_setopt(curl, CURLOPT_TIMEOUT, 10L);
 
@@ -373,6 +569,7 @@ static size_t audit_aur_packages(CURL *curl, struct foreign_pkg *pkgs,
     const char *obj_start = NULL;
     int depth = 0;
     int in_str = 0;
+    int in_array = 0;
 
     for (const char *p = cursor; *p != '\0'; p++) {
       if (in_str) {
@@ -386,6 +583,12 @@ static size_t audit_aur_packages(CURL *curl, struct foreign_pkg *pkgs,
         in_str = 1;
         continue;
       }
+      if (*p == '[' && depth == 0) {
+        in_array = 1;
+        continue;
+      }
+      if (*p == ']' && depth == 0 && in_array)
+        break;
 
       if (*p == '{') {
         if (depth == 0)
@@ -400,34 +603,14 @@ static size_t audit_aur_packages(CURL *curl, struct foreign_pkg *pkgs,
               extract_json_str(obj_start, p, "\"Version\":", aur_ver,
                                sizeof(aur_ver)) == 0) {
 
-            const char *ood = strstr(obj_start, "\"OutOfDate\":");
-            int is_ood = 0;
-            if (ood && ood < p) {
-              ood += 12;
-              while (ood < p && (*ood == ' ' || *ood == '\t'))
-                ood++;
-              if (ood < p && isdigit((unsigned char)*ood))
-                is_ood = 1;
-            }
+            const char *ood = find_json_field(obj_start, p, "OutOfDate");
+            int is_ood = (ood && ood < p && isdigit((unsigned char)*ood));
 
             // AUR uses a JSON null Maintainer field for orphaned packages.
-            const char *maint = strstr(obj_start, "\"Maintainer\"");
-            int is_orphaned = 0;
-            if (maint && maint < p) {
-              maint += strlen("\"Maintainer\"");
-              while (maint < p && (*maint == ' ' || *maint == '\t' ||
-                                   *maint == '\r' || *maint == '\n'))
-                maint++;
-              if (maint < p && *maint == ':') {
-                maint++;
-                while (maint < p && (*maint == ' ' || *maint == '\t' ||
-                                     *maint == '\r' || *maint == '\n'))
-                  maint++;
-                if (maint + 4 <= p && strncmp(maint, "null", 4) == 0 &&
-                    (maint + 4 == p || !isalnum((unsigned char)maint[4])))
-                  is_orphaned = 1;
-              }
-            }
+            const char *maint = find_json_field(obj_start, p, "Maintainer");
+            int is_orphaned =
+                (maint && maint + 4 <= p && strncmp(maint, "null", 4) == 0 &&
+                 (maint + 4 == p || !isalnum((unsigned char)maint[4])));
 
             for (size_t i = batch_start; i < batch_end; i++) {
               if (strcmp(pkgs[i].name, pkg_name) == 0) {
@@ -532,24 +715,9 @@ static time_t last_pacman_upgrade_time(void) {
         !strstr(line, "[ALPM] upgraded ") && !strstr(line, "[ALPM] installed "))
       continue;
 
-    int y, mo, d, H, M, S, tzh, tzm;
-    char tzs;
-    if (sscanf(line, "[%d-%d-%dT%d:%d:%d%c%2d%2d]", &y, &mo, &d, &H, &M, &S,
-               &tzs, &tzh, &tzm) == 9) {
-      struct tm tm;
-      memset(&tm, 0, sizeof(tm));
-      tm.tm_year = y - 1900;
-      tm.tm_mon = mo - 1;
-      tm.tm_mday = d;
-      tm.tm_hour = H;
-      tm.tm_min = M;
-      tm.tm_sec = S;
-      time_t t = timegm(&tm);
-      if (t != (time_t)-1) {
-        long off = (long)tzh * 3600L + (long)tzm * 60L;
-        last = (tzs == '-') ? (t + off) : (t - off);
-      }
-    }
+    time_t t = 0;
+    if (parse_pacman_log_ts(line, &t) == 0)
+      last = t;
   }
   fclose(fp);
   return last;
@@ -557,7 +725,7 @@ static time_t last_pacman_upgrade_time(void) {
 
 // Locale-independent parser for RSS RFC-2822 dates, e.g.:
 // "Wed, 21 Oct 2026 13:58:42 +0000"
-static time_t parse_rfc2822_date(const char *s) {
+time_t parse_rfc2822_date(const char *s) {
   static const char *const months[12] = {"Jan", "Feb", "Mar", "Apr",
                                          "May", "Jun", "Jul", "Aug",
                                          "Sep", "Oct", "Nov", "Dec"};
@@ -598,10 +766,9 @@ static time_t parse_rfc2822_date(const char *s) {
 }
 
 // Extracts text between `open_tag` and `close_tag` inside [start, end),
-// decoding basic XML character entities in place.
-static int extract_xml_tag(const char *start, const char *end,
-                           const char *open_tag, const char *close_tag,
-                           char *out, size_t out_sz) {
+// stripping optional CDATA wrappers and decoding XML/numeric entities.
+int extract_xml_tag(const char *start, const char *end, const char *open_tag,
+                    const char *close_tag, char *out, size_t out_sz) {
   const char *a = strstr(start, open_tag);
   if (!a || a >= end)
     return -1;
@@ -609,6 +776,12 @@ static int extract_xml_tag(const char *start, const char *end,
   const char *b = strstr(a, close_tag);
   if (!b || b > end)
     return -1;
+
+  if (b - a >= 12 && strncmp(a, "<![CDATA[", 9) == 0 &&
+      strncmp(b - 3, "]]>", 3) == 0) {
+    a += 9;
+    b -= 3;
+  }
 
   size_t i = 0;
   while (a < b && i + 1 < out_sz) {
@@ -629,10 +802,34 @@ static int extract_xml_tag(const char *start, const char *end,
         out[i++] = '"';
         a += 6;
         continue;
-      } else if (strncmp(a, "&#39;", 5) == 0 || strncmp(a, "&apos;", 6) == 0) {
+      } else if (strncmp(a, "&apos;", 6) == 0) {
         out[i++] = '\'';
-        a += (a[1] == '#') ? 5 : 6;
+        a += 6;
         continue;
+      } else if (a + 3 < b && a[1] == '#') {
+        const char *semi = memchr(a + 2, ';', (size_t)(b - (a + 2)));
+        if (semi && semi - a <= 10) {
+          char *ep = NULL;
+          unsigned long cp = 0;
+          if (a[2] == 'x' || a[2] == 'X')
+            cp = strtoul(a + 3, &ep, 16);
+          else
+            cp = strtoul(a + 2, &ep, 10);
+          if (ep == semi) {
+            if (cp >= 0x20 && cp <= 0x7E)
+              out[i++] = (char)cp;
+            else if (cp == 8211 || cp == 8212)
+              out[i++] = '-';
+            else if (cp == 8216 || cp == 8217)
+              out[i++] = '\'';
+            else if (cp == 8220 || cp == 8221)
+              out[i++] = '"';
+            else
+              out[i++] = ' ';
+            a = semi + 1;
+            continue;
+          }
+        }
       }
     }
     out[i++] = *a++;
@@ -643,19 +840,20 @@ static int extract_xml_tag(const char *start, const char *end,
 
 // Fetches the official Arch Linux News RSS feed and highlights any advisories
 // published since the system's last pacman upgrade (or within the last 14 days
-// if /var/log/pacman.log has no prior timestamp).
-static void check_arch_news(CURL *curl) {
+// if /var/log/pacman.log has no prior timestamp). Returns the count of fresh
+// advisories found.
+static size_t check_arch_news(CURL *curl) {
   time_t cutoff = last_pacman_upgrade_time();
   if (cutoff <= 0)
     cutoff = time(NULL) - 14 * 86400;
 
   struct mem_buf resp = {malloc(1), 0};
   if (!resp.data)
-    return;
+    return 0;
   resp.data[0] = '\0';
 
   curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, write_cb);
-  curl_easy_setopt(curl, CURLOPT_USERAGENT, "upgrade-alpm/3.0");
+  curl_easy_setopt(curl, CURLOPT_USERAGENT, "upgrade-alpm/" UPGRADE_VERSION);
   curl_easy_setopt(curl, CURLOPT_ACCEPT_ENCODING, "");
   curl_easy_setopt(curl, CURLOPT_TIMEOUT, 6L);
   curl_easy_setopt(curl, CURLOPT_URL, "https://archlinux.org/feeds/news/");
@@ -663,7 +861,7 @@ static void check_arch_news(CURL *curl) {
 
   if (curl_easy_perform(curl) != CURLE_OK) {
     free(resp.data);
-    return; // Non-fatal if archlinux.org is unreachable
+    return 0; // Non-fatal if archlinux.org is unreachable
   }
 
   size_t fresh_news = 0;
@@ -699,6 +897,7 @@ static void check_arch_news(CURL *curl) {
            CLR_RESET);
   }
   free(resp.data);
+  return fresh_news;
 }
 
 // Expands pacman's $repo / $arch placeholders in a Server URL template and
@@ -733,25 +932,40 @@ static void add_repo_server(alpm_db_t *db, const char *tmpl, const char *arch) {
   alpm_db_add_server(db, url);
 }
 
-// Reads `Server = ...` lines from an Include'd mirrorlist into `db`
-static void add_servers_from_include(alpm_db_t *db, const char *path,
+// Reads `Server = ...` lines from an Include'd mirrorlist (supporting glob
+// patterns like `/etc/pacman.d/repos/*.conf`) into `db`.
+static void add_servers_from_include(alpm_db_t *db, const char *pattern,
                                      const char *arch) {
-  FILE *fp = fopen(path, "r");
-  if (!fp)
+  glob_t gl;
+  if (glob(pattern, GLOB_NOCHECK, NULL, &gl) != 0)
     return;
 
-  char line[1024];
-  while (fgets(line, sizeof(line), fp)) {
-    char *p = line;
-    while (*p == ' ' || *p == '\t')
-      p++;
-    if (strncmp(p, "Server", 6) == 0) {
-      char *v = conf_value(p);
-      if (v)
-        add_repo_server(db, v, arch);
+  for (size_t gi = 0; gi < gl.gl_pathc; gi++) {
+    FILE *fp = fopen(gl.gl_pathv[gi], "r");
+    if (!fp)
+      continue;
+
+    char line[1024];
+    while (fgets(line, sizeof(line), fp)) {
+      char *p = line;
+      while (*p == ' ' || *p == '\t')
+        p++;
+      if (strncmp(p, "Server", 6) == 0 &&
+          (p[6] == ' ' || p[6] == '\t' || p[6] == '=')) {
+        char *v = conf_value(p);
+        if (v)
+          add_repo_server(db, v, arch);
+      }
     }
+    fclose(fp);
   }
-  fclose(fp);
+  globfree(&gl);
+}
+
+static int conf_key_eq(const char *p, const char *key) {
+  size_t k = strlen(key);
+  return strncmp(p, key, k) == 0 &&
+         (p[k] == ' ' || p[k] == '\t' || p[k] == '=');
 }
 
 // Dynamically parses /etc/pacman.conf to register all configured repositories
@@ -794,15 +1008,15 @@ static void register_pacman_repos(alpm_handle_t *handle) {
               alpm_register_syncdb(handle, repo_name, ALPM_SIG_USE_DEFAULT);
         }
       }
-    } else if (cur_db && strncmp(p, "Server", 6) == 0) {
+    } else if (cur_db && conf_key_eq(p, "Server")) {
       char *v = conf_value(p);
       if (v)
         add_repo_server(cur_db, v, arch);
-    } else if (cur_db && strncmp(p, "Include", 7) == 0) {
+    } else if (cur_db && conf_key_eq(p, "Include")) {
       char *v = conf_value(p);
       if (v)
         add_servers_from_include(cur_db, v, arch);
-    } else if (strncmp(p, "Architecture", 12) == 0) {
+    } else if (conf_key_eq(p, "Architecture")) {
       // Only the first listed architecture is used for $arch expansion
       char *v = conf_value(p);
       if (v) {
@@ -810,10 +1024,9 @@ static void register_pacman_repos(alpm_handle_t *handle) {
         if (strcmp(v, "auto") != 0)
           snprintf(arch, sizeof(arch), "%s", v);
       }
-    } else if (strncmp(p, "IgnorePkg", 9) == 0 ||
-               strncmp(p, "IgnoreGroup", 11) == 0) {
+    } else if (conf_key_eq(p, "IgnorePkg") || conf_key_eq(p, "IgnoreGroup")) {
       // Register ignored packages/groups so telemetry matches pacman's behavior
-      int is_group = (strncmp(p, "IgnoreGroup", 11) == 0);
+      int is_group = conf_key_eq(p, "IgnoreGroup");
       char *eq = strchr(p, '=');
       if (eq) {
         char *tok = strtok(eq + 1, " \t\r\n");
@@ -943,15 +1156,52 @@ static int is_keyring_pkg(const char *name) {
   return (len > 8 && strcmp(name + len - 8, "-keyring") == 0);
 }
 
+// Checks installed `*-keyring` packages against the system's sync DBs in
+// /var/lib/pacman/sync and appends any that have a newer version available.
+// Returns the number of outdated keyring packages found.
+int detect_pending_keyrings(struct str_vec *out) {
+  if (!out)
+    return 0;
+  alpm_errno_t err;
+  alpm_handle_t *handle = alpm_initialize("/", "/var/lib/pacman", &err);
+  if (!handle)
+    return 0;
+  register_pacman_repos(handle);
+  alpm_db_t *localdb = alpm_get_localdb(handle);
+  alpm_list_t *syncdbs = alpm_get_syncdbs(handle);
+
+  int found = 0;
+  for (alpm_list_t *i = alpm_db_get_pkgcache(localdb); i != NULL;
+       i = alpm_list_next(i)) {
+    alpm_pkg_t *lp = i->data;
+    const char *name = alpm_pkg_get_name(lp);
+    if (!is_keyring_pkg(name) || alpm_pkg_should_ignore(handle, lp))
+      continue;
+    for (alpm_list_t *j = syncdbs; j != NULL; j = alpm_list_next(j)) {
+      alpm_pkg_t *sp = alpm_db_get_pkg(j->data, name);
+      if (sp) {
+        if (alpm_pkg_vercmp(alpm_pkg_get_version(sp), alpm_pkg_get_version(lp)) >
+            0) {
+          str_vec_add_unique(out, name);
+          found++;
+        }
+        break;
+      }
+    }
+  }
+  alpm_release(handle);
+  return found;
+}
+
 // In read-only check mode (`check_only == 1`), refreshes sync DBs into a
 // private user-owned dbpath, compares repo + AUR versions, and checks Arch
 // News. During a full upgrade (`check_only == 0`), avoids duplicating the
 // sync DB download (and AUR RPC query when yay/paru is present) since step [1]
 // immediately runs `-Syu`.
 void run_alpm_telemetry(int check_only, int has_aur_helper,
-                        int *keyring_needs_update) {
-  if (keyring_needs_update)
-    *keyring_needs_update = 0;
+                        struct str_vec *keyrings_out, size_t *fresh_news_out) {
+  if (fresh_news_out)
+    *fresh_news_out = 0;
 
   // Fast path for full upgrade when yay/paru will handle repo + AUR sync itself:
   // only check Arch Linux News before upgrading.
@@ -959,7 +1209,9 @@ void run_alpm_telemetry(int check_only, int has_aur_helper,
     curl_global_init(CURL_GLOBAL_DEFAULT);
     CURL *curl = curl_easy_init();
     if (curl) {
-      check_arch_news(curl);
+      size_t fn = check_arch_news(curl);
+      if (fresh_news_out)
+        *fresh_news_out = fn;
       curl_easy_cleanup(curl);
     }
     curl_global_cleanup();
@@ -1070,8 +1322,8 @@ void run_alpm_telemetry(int check_only, int has_aur_helper,
       const char *sync_ver = alpm_pkg_get_version(sync_pkg);
       if (alpm_pkg_vercmp(sync_ver, local_ver) > 0 &&
           !alpm_pkg_should_ignore(handle, local_pkg)) {
-        if (is_keyring_pkg(name) && keyring_needs_update)
-          *keyring_needs_update = 1;
+        if (is_keyring_pkg(name) && keyrings_out)
+          str_vec_add_unique(keyrings_out, name);
         if (check_only) {
           if (repo_updates == 0) {
             printf(CLR_YELLOW "\n[!] Pending Repo Updates (%s):\n" CLR_RESET,
@@ -1092,14 +1344,16 @@ void run_alpm_telemetry(int check_only, int has_aur_helper,
   if (curl) {
     if (foreign_count > 0)
       aur_updates = audit_aur_packages(curl, foreign, foreign_count);
-    check_arch_news(curl);
+    size_t fn = check_arch_news(curl);
+    if (fresh_news_out)
+      *fresh_news_out = fn;
     curl_easy_cleanup(curl);
   }
   curl_global_cleanup();
 
   clock_gettime(CLOCK_MONOTONIC, &t1);
-  double elapsed_ms =
-      (t1.tv_sec - t0.tv_sec) * 1000.0 + (t1.tv_nsec - t0.tv_nsec) / 1e6;
+  double elapsed_ms = (double)(t1.tv_sec - t0.tv_sec) * 1000.0 +
+                      (double)(t1.tv_nsec - t0.tv_nsec) / 1e6;
   double total_gib = (double)total_bytes / (1024.0 * 1024.0 * 1024.0);
 
   printf(CLR_CYAN "\n:: ALPM Telemetry Summary (%.1f ms):\n" CLR_RESET,

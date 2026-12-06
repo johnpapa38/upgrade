@@ -43,21 +43,102 @@ static void inspect_mountpoint(const char *target, int *is_mounted,
 
   char line[1024];
   while (fgets(line, sizeof(line), fp)) {
-    char mnt[512], opts[256], fstype[64];
+    char mnt[512], opts[256], fstype[64], src[256], sb_opts[256];
     if (sscanf(line, "%*s %*s %*s %*s %511s %255s", mnt, opts) != 2)
       continue;
     if (strcmp(mnt, target) != 0)
       continue;
     const char *sep = strstr(line, " - ");
-    if (!sep || sscanf(sep + 3, "%63s", fstype) != 1)
+    sb_opts[0] = '\0';
+    if (!sep || sscanf(sep + 3, "%63s %255s %255s", fstype, src, sb_opts) < 1)
       continue;
     if (strcmp(fstype, "autofs") == 0)
       continue;
 
     *is_mounted = 1;
-    *is_ro = has_csv_opt(opts, "ro");
+    *is_ro = has_csv_opt(opts, "ro") || has_csv_opt(sb_opts, "ro");
   }
   fclose(fp);
+}
+
+// Returns 1 if the system is on AC power (or has no battery, e.g. desktop),
+// 0 if any battery is currently discharging.
+int is_on_ac_power(void) {
+  DIR *pd = opendir("/sys/class/power_supply");
+  if (!pd)
+    return 1;
+  int discharging = 0;
+  struct dirent *ent;
+  while ((ent = readdir(pd)) != NULL) {
+    if (strncmp(ent->d_name, "BAT", 3) != 0)
+      continue;
+    char bpath[PATH_MAX], status[32] = "";
+    snprintf(bpath, sizeof(bpath), "/sys/class/power_supply/%s/status",
+             ent->d_name);
+    if (read_small_file(bpath, status, sizeof(status)) == 0 &&
+        strcmp(status, "Discharging") == 0) {
+      discharging = 1;
+      break;
+    }
+  }
+  closedir(pd);
+  return !discharging;
+}
+
+// Pre-flight battery check: runs BEFORE package transactions so a laptop on
+// critically low discharging battery warns (and confirms on TTY unless -y)
+// before risking a mid-upgrade power loss. Returns 0 to proceed, -1 to abort.
+int check_battery_preflight(int check_only, int assume_yes) {
+  DIR *pd = opendir("/sys/class/power_supply");
+  if (!pd)
+    return 0;
+
+  int low_bat = 0;
+  int lowest_cap = 100;
+  char low_name[64] = "";
+
+  struct dirent *ent;
+  while ((ent = readdir(pd)) != NULL) {
+    if (strncmp(ent->d_name, "BAT", 3) != 0)
+      continue;
+    char bpath[PATH_MAX], status[32] = "", cap_s[32] = "";
+    snprintf(bpath, sizeof(bpath), "/sys/class/power_supply/%s/status",
+             ent->d_name);
+    if (read_small_file(bpath, status, sizeof(status)) != 0 ||
+        strcmp(status, "Discharging") != 0)
+      continue;
+    snprintf(bpath, sizeof(bpath), "/sys/class/power_supply/%s/capacity",
+             ent->d_name);
+    if (read_small_file(bpath, cap_s, sizeof(cap_s)) == 0) {
+      int cap = atoi(cap_s);
+      if (cap >= 0 && cap < 20) {
+        low_bat = 1;
+        if (cap < lowest_cap) {
+          lowest_cap = cap;
+          snprintf(low_name, sizeof(low_name), "%.63s", ent->d_name);
+        }
+      }
+    }
+  }
+  closedir(pd);
+
+  if (!low_bat)
+    return 0;
+
+  printf(CLR_RED "[!] Battery %s is at %d%% (Discharging) — plug in AC power "
+                 "to avoid power loss during upgrade!\n" CLR_RESET,
+         low_name, lowest_cap);
+  if (!check_only && !assume_yes && isatty(STDIN_FILENO)) {
+    printf(CLR_YELLOW "    Continue with upgrade on low battery? [y/N]: "
+                      CLR_RESET);
+    fflush(NULL);
+    char ans[32] = "";
+    if (!fgets(ans, sizeof(ans), stdin) || (ans[0] != 'y' && ans[0] != 'Y')) {
+      printf(":: Upgrade aborted.\n");
+      return -1;
+    }
+  }
+  return 0;
 }
 
 // Verifies that any /boot, /efi, or /boot/efi partition listed in /etc/fstab
@@ -175,15 +256,7 @@ int check_boot_mounts(int check_only) {
 
 // ---- disk SMART health -----------------------------------------------------
 
-struct smart_info {
-  int seen;   // Any recognisable SMART output at all
-  int health; // 1 = PASSED/OK, 0 = FAILED, -1 = unknown
-  int wear_left;
-  long long realloc_ct, pending, uncorr, crc, poh, media_err, temp;
-  long long pct_used, spare, spare_thr, crit_warn;
-};
-
-static void parse_smart_output(const char *buf, struct smart_info *si) {
+void parse_smart_output(const char *buf, struct smart_info *si) {
   memset(si, 0, sizeof(*si));
   si->health = -1;
   si->wear_left = -1;
@@ -234,11 +307,16 @@ static void parse_smart_output(const char *buf, struct smart_info *si) {
       // ID NAME FLAG VALUE WORST THRESH TYPE UPDATED WHEN_FAILED RAW
       char name[64];
       int id;
-      if (sscanf(line, " %d %63s", &id, name) != 2)
+      if (sscanf(line, " %d %63s", &id, name) != 2 || id < 1 || id > 255)
+        continue;
+      const char *raw_col = skip_tokens(line, 9);
+      while (*raw_col == ' ' || *raw_col == '\t')
+        raw_col++;
+      if (*raw_col == '\0')
         continue;
       si->seen = 1;
       long long raw = 0, norm = 0;
-      int has_raw = parse_first_int(skip_tokens(line, 9), &raw);
+      int has_raw = parse_first_int(raw_col, &raw);
       int has_norm = parse_first_int(skip_tokens(line, 3), &norm);
 
       if (has_raw && strcmp(name, "Reallocated_Sector_Ct") == 0)
@@ -387,6 +465,7 @@ static void check_disks_smart(void) {
     return;
 
   int root = (geteuid() == 0);
+  int reported_any = 0, perm_skipped = 0;
   for (int i = 0; i < count; i++) {
     const char *name = names[i];
     char path[PATH_MAX], model[96] = "", rot[8] = "", sz_s[32] = "";
@@ -434,9 +513,19 @@ static void check_disks_smart(void) {
 
     char out[16384];
     int rc = -1;
-    if (capture_cmd_output(argv, out, sizeof(out), &rc) < 0)
-      out[0] = '\0';
+    ssize_t got = capture_cmd_output_timeout(argv, out, sizeof(out), &rc, 10);
+    if (got <= 0) {
+      if (!root && rc == 1)
+        perm_skipped++;
+      continue;
+    }
+    reported_any = 1;
     report_disk(label, rotational, out);
+  }
+  if (!reported_any && perm_skipped > 0) {
+    printf(CLR_MAGENTA "[i] SMART disk health skipped for %d internal disk(s) "
+                       "(no cached sudo ticket in -c mode).\n" CLR_RESET,
+           perm_skipped);
   }
 }
 
@@ -496,9 +585,14 @@ static void check_dimm_inventory(unsigned long long mem_total_kb) {
     long long sz;
     if (!v || !parse_first_int(v, &sz) || sz <= 0)
       continue; // "No Module Installed" etc.
-    installed_mb += (strstr(v, "GB") || strstr(v, "GiB"))
-                        ? (unsigned long long)sz * 1024ULL
-                        : (unsigned long long)sz;
+    if (strstr(v, "TB") || strstr(v, "TiB"))
+      installed_mb += (unsigned long long)sz * 1024ULL * 1024ULL;
+    else if (strstr(v, "GB") || strstr(v, "GiB"))
+      installed_mb += (unsigned long long)sz * 1024ULL;
+    else if (strstr(v, "kB") || strstr(v, "KiB"))
+      installed_mb += (unsigned long long)sz / 1024ULL;
+    else
+      installed_mb += (unsigned long long)sz;
     dimms++;
   }
   if (dimms == 0 || installed_mb == 0)
@@ -657,8 +751,9 @@ static void check_cpu_thermals(void) {
     }
   }
 
-  // 3. Check CPU thermal throttle counters across all cores
+  // 3. Check CPU thermal throttle counters across all cores (Intel sysfs)
   unsigned long long throttle_events = 0;
+  int have_throttle_sysfs = 0;
   DIR *cd = opendir("/sys/devices/system/cpu");
   if (cd) {
     struct dirent *ent;
@@ -670,8 +765,10 @@ static void check_cpu_thermals(void) {
       snprintf(cpath, sizeof(cpath),
                "/sys/devices/system/cpu/%s/thermal_throttle/core_throttle_count",
                ent->d_name);
-      if (read_small_file(cpath, cbuf, sizeof(cbuf)) == 0)
+      if (read_small_file(cpath, cbuf, sizeof(cbuf)) == 0) {
+        have_throttle_sysfs = 1;
         throttle_events += strtoull(cbuf, NULL, 10);
+      }
     }
     closedir(cd);
   }
@@ -695,17 +792,18 @@ static void check_cpu_thermals(void) {
                "boot\n",
                throttle_events);
       }
-    } else {
+    } else if (have_throttle_sysfs) {
       printf(CLR_GREEN "[✓] CPU thermals: %.1f°C (%s%s), 0 throttle events.\n"
                        CLR_RESET,
              degc, best_sensor, gov_info);
+    } else {
+      printf(CLR_GREEN "[✓] CPU thermals: %.1f°C (%s%s).\n" CLR_RESET, degc,
+             best_sensor, gov_info);
     }
   }
 }
 
 static void check_gpu_thermals(void) {
-  int reported = 0;
-
   DIR *hd = opendir("/sys/class/hwmon");
   if (hd) {
     struct dirent *ent;
@@ -719,7 +817,8 @@ static void check_gpu_thermals(void) {
         continue;
       if (strcmp(sensor_name, "amdgpu") != 0 &&
           strcmp(sensor_name, "radeon") != 0 &&
-          strcmp(sensor_name, "nouveau") != 0)
+          strcmp(sensor_name, "nouveau") != 0 &&
+          strcmp(sensor_name, "i915") != 0 && strcmp(sensor_name, "xe") != 0)
         continue;
 
       char tpath[PATH_MAX], tbuf[32];
@@ -748,12 +847,13 @@ static void check_gpu_thermals(void) {
         printf(CLR_GREEN "[✓] GPU thermals: %.1f°C (%s).\n" CLR_RESET, degc,
                sensor_name);
       }
-      reported = 1;
     }
     closedir(hd);
   }
 
-  if (!reported && have_cmd("nvidia-smi")) {
+  // Always check nvidia-smi even when an integrated AMD/Intel GPU was reported
+  // above (common on hybrid laptops).
+  if (have_cmd("nvidia-smi")) {
     char out[512];
     int rc = -1;
     char *const cmd[] = {"nvidia-smi",
@@ -895,10 +995,9 @@ static void check_fs_raid_battery(int check_only) {
         snprintf(health_str, sizeof(health_str), ", %.0f%% battery health",
                  health_pct);
 
-      if (!check_only && strcmp(status, "Discharging") == 0 && cap >= 0 &&
-          cap < 20) {
-        printf(CLR_RED "[!] Battery %s: %d%% (Discharging%s) — plug in AC "
-                       "power to avoid power loss during upgrade!\n" CLR_RESET,
+      if (strcmp(status, "Discharging") == 0 && cap >= 0 && cap < 20) {
+        printf(CLR_YELLOW "[!] Battery %s: %d%% (Discharging%s — low battery).\n"
+                          CLR_RESET,
                ent->d_name, cap, health_str);
       } else if (cap >= 0) {
         printf(CLR_GREEN "[✓] Battery %s: %d%% (%s%s).\n" CLR_RESET,
@@ -977,7 +1076,8 @@ static void check_fs_raid_battery(int check_only) {
     }
   }
 
-  // 5. Check fstrim.timer when non-rotational disks exist without `discard`
+  // 5. Check fstrim.timer when internal non-rotational disks exist without
+  // online `discard` mount options
   if (access("/run/systemd/system", F_OK) == 0 && have_cmd("systemctl")) {
     int has_ssd = 0;
     DIR *bd = opendir("/sys/block");
@@ -987,6 +1087,11 @@ static void check_fs_raid_battery(int check_only) {
         if (strncmp(ent->d_name, "nvme", 4) != 0 &&
             strncmp(ent->d_name, "sd", 2) != 0)
           continue;
+        char rem_path[PATH_MAX], rem[8] = "";
+        snprintf(rem_path, sizeof(rem_path), "/sys/block/%s/removable",
+                 ent->d_name);
+        if (read_small_file(rem_path, rem, sizeof(rem)) == 0 && rem[0] == '1')
+          continue; // Ignore USB flash drives / card readers
         char rpath[PATH_MAX], rot[8] = "";
         snprintf(rpath, sizeof(rpath), "/sys/block/%s/queue/rotational",
                  ent->d_name);
@@ -1003,7 +1108,18 @@ static void check_fs_raid_battery(int check_only) {
     if (mp) {
       char line[1024];
       while (fgets(line, sizeof(line), mp)) {
-        if (strstr(line, "discard")) {
+        char opts[256] = "", sb_opts[256] = "";
+        if (sscanf(line, "%*s %*s %*s %*s %*s %255s", opts) != 1)
+          continue;
+        const char *sep = strstr(line, " - ");
+        if (sep)
+          sscanf(sep + 3, "%*s %*s %255s", sb_opts);
+        if (has_csv_opt(opts, "discard") ||
+            has_csv_opt(opts, "discard=async") ||
+            has_csv_opt(opts, "discard=sync") ||
+            has_csv_opt(sb_opts, "discard") ||
+            has_csv_opt(sb_opts, "discard=async") ||
+            has_csv_opt(sb_opts, "discard=sync")) {
           has_discard = 1;
           break;
         }
@@ -1044,7 +1160,7 @@ static void check_fs_raid_battery(int check_only) {
 
 // ---- kernel log: storage / filesystem / machine-check / OOM -----------------
 
-static void check_kernel_hw_errors(int check_only) {
+static void check_kernel_hw_errors(void) {
   if (!have_cmd("journalctl"))
     return;
 
@@ -1055,14 +1171,16 @@ static void check_kernel_hw_errors(int check_only) {
   int rc = -1;
   char *const cmd[] = {"journalctl", "-k", "-b",    "-p", "err", "-o",
                        "cat",        "--no-pager", "-n", "4000", NULL};
-  ssize_t got = capture_cmd_output(cmd, buf, cap, &rc);
-  if ((got < 0 || rc != 0) && !check_only && geteuid() != 0) {
+  ssize_t got = capture_cmd_output_timeout(cmd, buf, cap, &rc, 15);
+  if ((got < 0 || rc != 0) && geteuid() != 0) {
     char *const scmd[] = {"sudo",       "-n", "journalctl", "-k", "-b", "-p",
                           "err",        "-o", "cat", "--no-pager", "-n", "4000",
                           NULL};
-    got = capture_cmd_output(scmd, buf, cap, &rc);
+    got = capture_cmd_output_timeout(scmd, buf, cap, &rc, 15);
   }
   if (got < 0 || rc != 0) {
+    printf(CLR_MAGENTA "[i] Kernel log check skipped (no journal read "
+                       "permission).\n" CLR_RESET);
     free(buf);
     return;
   }
@@ -1090,7 +1208,10 @@ static void check_kernel_hw_errors(int check_only) {
               (strstr(line, "timeout") || strstr(line, "controller is down"))))
       k = K_DISK;
     else if (strstr(line, "EXT4-fs error") || strstr(line, "BTRFS error") ||
-             strstr(line, "csum failed") || strstr(line, "XFS") ||
+             strstr(line, "csum failed") ||
+             (strstr(line, "XFS (") &&
+              (strstr(line, "error") || strstr(line, "Corruption") ||
+               strstr(line, "corruption") || strstr(line, "Shutting down"))) ||
              strstr(line, "corruption detected"))
       k = K_FS;
     else if (strstr(line, "Out of memory") || strstr(line, "oom-kill:"))
@@ -1130,6 +1251,6 @@ void check_hardware_health(int check_only) {
   check_cpu_thermals();
   check_gpu_thermals();
   check_fs_raid_battery(check_only);
-  check_kernel_hw_errors(check_only);
+  check_kernel_hw_errors();
 }
 

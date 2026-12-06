@@ -18,18 +18,23 @@ One command to keep an Arch Linux system fully up to date: official repos, AUR, 
   - Keeps the login fresh in the background, so long AUR builds never stop to ask again.
   - The password is handled entirely by `sudo`; `upgrade` never sees or stores it.
 - **Upgrades everything smoothly**
-  - Checks internet connectivity and clears stale `/var/lib/pacman/db.lck` automatically if its owning process is gone
-  - Refreshes `/etc/pacman.d/mirrorlist` via `reflector` (saving a `.bak` backup) when mirrors are missing, `.pacnew`, or older than 30 days
-  - Runs fully unattended once `sudo` is entered (`--noconfirm --ask=4` for pacman/yay/paru, `-y` for Flatpak) and automatically refreshes keys or falls back to repo updates if an AUR build blocks
-  - Updates Flatpak (system and user installations) and Snap automatically
-- **Cleans up & repairs natively**
-  - Rebuilds outdated foreign/AUR packages automatically when `checkrebuild` (`rebuild-detector`) flags broken shared-library links (and reports any that fail to rebuild)
-  - Runs `dkms autoinstall` automatically during upgrades if any DKMS module is unbuilt
-  - Reloads system and `--user` systemd daemon units after package updates and enables `fstrim.timer` on SSDs (unless masked)
-  - Removes orphaned dependencies directly via `libalpm`
-  - Trims both the pacman cache and `~/.cache/yay` / `~/.cache/paru/clone` built `.pkg.tar*` archives (keeps the last 2 versions of installed packages, drops cached tarballs for uninstalled packages, sweeps leftover `download-*` sandbox folders, and leaves `PKGBUILD`s / git clones untouched)
-  - Audits and vacuums `/var/log/journal` when it exceeds `500 MiB`
+  - Pre-flight internet check (probing your active mirror first, plus `archlinux.org`), low-battery protection before touching packages, active-process stale `/var/lib/pacman/db.lck` detection (re-verified right before removal), and `systemd-inhibit` sleep/shutdown locking during the transaction
+  - Refreshes `/etc/pacman.d/mirrorlist` via `reflector` (honoring `/etc/xdg/reflector/reflector.conf` when present and saving a `.bak` backup) when mirrors are missing, `.pacnew`, or older than 30 days
+  - Runs unattended once `sudo` is entered (`--noconfirm --ask=4` for pacman/yay/paru, `-y` for Flatpak), refreshes outdated `*-keyring` packages when actually needed, and falls back to official repo updates cleanly if an AUR build fails
+  - Updates Flatpak (system and user installations), Snap, and optional LVFS firmware (`--firmware`, on AC power only)
+- **Cleans up, repairs & restarts natively**
+  - Rebuilds outdated foreign/AUR packages automatically when `checkrebuild` (`rebuild-detector`) flags broken shared-library links (and remembers unfixable broken PKGBUILDs/prebuilts until fixed)
+  - Runs `dkms autoinstall` automatically during upgrades if any DKMS module is unbuilt, and keeps `systemd-boot` synced on the ESP via `bootctl update --graceful`
+  - Reloads system and `--user` systemd daemon units, auto-restarts safe background services holding stale libraries (skipping D-Bus, logind, display managers, network/SSH, desktop/audio, and containers), and enables `fstrim.timer` on internal SSDs (unless masked or `discard` is mounted)
+  - Removes orphaned dependencies directly via `libalpm` (with a safety confirmation guard if >25 orphans appear at once)
+  - Trims both the pacman cache and `~/.cache/yay` / `~/.cache/paru/clone` built `.pkg.tar*` archives (keeps the last 2 versions of installed packages by default, drops uninstalled, sweeps leftover `download-*` sandbox folders, leaves `PKGBUILD`s / git clones untouched)
+  - Rotates and vacuums `/var/log/journal` when it exceeds `500 MiB` (configurable)
   - Removes unused Flatpak runtimes
+- **Smart, safety-gated reboot control**
+  - Distinguishes **kernel replacement** (`REBOOT_REQUIRED`, catching leftover DKMS dirs and `kernel-modules-hook`), **firmware/microcode/GPU driver updates** (`REBOOT_RECOMMENDED`, full reboot), and **userspace-only core updates** (`systemd`, `glibc`, `dbus`, `mesa` — eligible for ~3-second `systemctl soft-reboot`)
+  - Hard safety gates automatically block reboots if boot integrity (`vmlinuz`/initramfs/UKI/BLS Type #1), DKMS, or `pacman -Dkq` report errors
+  - Supports interactive single-key control (`--reboot=ask`, default on TTY), hands-free countdown auto-reboot (`-r` / `--reboot=auto`, `--reboot=recommended`, `--reboot=soft`), scheduled reboot (`--reboot=schedule` / `--reboot=+5`, cancelled with `up --cancel-reboot`), or `--no-reboot`
+  - Optional `~/.config/upgrade.conf` / `/etc/upgrade.conf` for persistent defaults, plus desktop completion notifications (`notify-send`) and clean piped logs (`NO_COLOR` / auto-stripped ANSI when non-TTY)
 - **Pre-upgrade snapshots & package consistency**
   - Creates a rollback snapshot before package transactions via `snapper` or `timeshift` (or integrates automatically with `snap-pac` ALPM hooks)
   - Upgradable vulnerability and CVE audit via `arch-audit` (when installed)
@@ -78,11 +83,35 @@ Uninstall with `sudo make uninstall`. Change the install location with `PREFIX`,
 ## Usage
 
 ```sh
-up                  # (or `upgrade`) update everything, clean caches, check health
-up -c               # read-only preview of updates and system health
-up -v               # show version
-up -h               # show help
+up                        # update everything, clean caches, check health, prompt if reboot needed
+up -c                     # read-only preview of updates and system health
+up -y                     # skip interactive confirmations (Arch News, low battery, large orphan sets)
+up -r                     # auto-reboot with 15s cancellable countdown if kernel was updated
+up --reboot=soft          # auto soft-reboot (~3s) on userspace core updates, full reboot on kernel
+up --reboot=+10           # schedule reboot in 10 minutes if needed
+up --cancel-reboot        # cancel a scheduled reboot (`shutdown -c`)
+up --no-reboot            # report reboot status only, never prompt or reboot
+up --firmware             # also refresh & apply LVFS firmware updates (on AC power)
+up --refresh-mirrors      # force reflector mirrorlist refresh
+up --no-aur --no-clean    # skip specific stages (--no-flatpak, --no-snap, --no-orphans, ...)
+up -v                     # show version
+up -h                     # show help
 ```
+
+### Optional config (`~/.config/upgrade.conf` or `/etc/upgrade.conf`)
+
+```ini
+reboot = auto           # ask | auto | recommended | soft | schedule | +5 | never
+reboot_delay = 15       # seconds before auto-reboot (press any key or Ctrl+C to cancel)
+keep_cache = 2          # pacman & AUR cached package versions to retain
+journal_cap_mib = 500   # systemd journal size limit in MiB
+restart_services = yes  # auto-restart safe background services holding stale libs
+firmware = no           # apply LVFS firmware updates automatically on AC power
+notify = yes            # desktop notification on completion via notify-send
+color = auto            # auto | always | never
+```
+
+CLI flags always override config file settings. Exit codes: `0` healthy, `1` upgrade failed/aborted, `2` upgrade succeeded with post-check health warnings.
 
 Run `make test` to execute the sanitizer-enabled unit tests.
 

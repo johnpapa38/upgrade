@@ -1,0 +1,36 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  build-and-test:
+    runs-on: ubuntu-latest
+    container:
+      image: archlinux:latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install build dependencies
+        run: pacman -Syu --noconfirm --needed base-devel curl pacman pkgconf
+      - name: Build release binary
+        run: make
+      - name: Run sanitizer unit tests
+        run: ASAN_OPTIONS=detect_leaks=0 make test
+      - name: Build debug binary and smoke-check CLI
+        run: |
+          make debug
+          ASAN_OPTIONS=detect_leaks=0 ./upgrade -v
+          ASAN_OPTIONS=detect_leaks=0 ./upgrade -h
+      - name: Verify staged install
+        run: |
+          make clean && make
+          make DESTDIR=/tmp/pkg PREFIX=/usr install
+          test -x /tmp/pkg/usr/bin/upgrade
+          test -L /tmp/pkg/usr/bin/up
+          test -f /tmp/pkg/usr/share/man/man1/upgrade.1
+          test -f /tmp/pkg/usr/share/bash-completion/completions/upgrade
+          test -f /tmp/pkg/usr/share/zsh/site-functions/_upgrade
+          test -f /tmp/pkg/usr/share/fish/vendor_completions.d/upgrade.fish

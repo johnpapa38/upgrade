@@ -1,0 +1,26 @@
+#compdef upgrade up
+
+_arguments -s \
+  '(-c --check)'{-c,--check}'[Read-only preview of pending updates and system health]' \
+  '(-y --yes)'{-y,--yes}'[Skip interactive confirmation prompts]' \
+  '(-r --reboot --no-reboot)'{-r,--reboot}'[Auto-reboot when kernel updated]' \
+  '(-r --reboot --no-reboot)--reboot=[Control post-upgrade reboot]:mode:(ask auto recommended soft schedule +5 never)' \
+  '(-r --reboot --no-reboot)--no-reboot[Never prompt or reboot after upgrade]' \
+  '--reboot-delay=[Countdown seconds before auto-reboot]:seconds:(0 5 10 15 30 60)' \
+  '--cancel-reboot[Cancel a previously scheduled reboot]' \
+  '--firmware[Refresh and apply LVFS firmware updates on AC power]' \
+  '--no-firmware[Skip LVFS firmware updates]' \
+  '--refresh-mirrors[Force mirrorlist refresh via reflector]' \
+  '--restart-services[Auto-restart safe stale services]' \
+  '--no-restart-services[Do not auto-restart stale services]' \
+  '--no-aur[Skip AUR helper and upgrade official repos only]' \
+  '--no-flatpak[Skip Flatpak updates and cleanup]' \
+  '--no-snap[Skip Snap refresh]' \
+  '--no-orphans[Skip orphaned dependency removal]' \
+  '--no-clean[Skip cache and journal cleanup]' \
+  '--no-snapshot[Skip pre-upgrade snapshot]' \
+  '--no-mirrors[Skip automatic mirror refresh]' \
+  '--no-notify[Disable desktop completion notification]' \
+  '--color=[Color output mode]:mode:(auto always never)' \
+  '(-v --version)'{-v,--version}'[Show version]' \
+  '(-h --help)'{-h,--help}'[Show help]'

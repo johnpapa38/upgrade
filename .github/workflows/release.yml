@@ -1,0 +1,93 @@
+name: Release & Publish AUR
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    container:
+      image: archlinux:latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build tools
+        run: pacman -Syu --noconfirm --needed base-devel curl git openssh pacman pkgconf
+
+      - name: Verify version, build & sanitizer tests
+        run: |
+          TAG_VER="${GITHUB_REF_NAME#v}"
+          SRC_VER="$(sed -n 's/^#define UPGRADE_VERSION "\([^"]*\)"/\1/p' src/upgrade.h)"
+          if [[ "$TAG_VER" != "$SRC_VER" ]]; then
+            echo "Tag v$TAG_VER does not match UPGRADE_VERSION=$SRC_VER" >&2
+            exit 1
+          fi
+          make clean && make
+          ASAN_OPTIONS=detect_leaks=0 make test
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          code="$(curl -sS -o /tmp/rel_resp.json -w '%{http_code}' -X POST \
+            -H "Accept: application/vnd.github+json" \
+            -H "Authorization: Bearer ${GH_TOKEN}" \
+            "https://api.github.com/repos/${GITHUB_REPOSITORY}/releases" \
+            -d "{\"tag_name\":\"${GITHUB_REF_NAME}\",\"name\":\"${GITHUB_REF_NAME}\",\"generate_release_notes\":true}")"
+          if [[ "$code" != "201" && "$code" != "422" ]]; then
+            cat /tmp/rel_resp.json >&2
+            exit 1
+          fi
+
+      - name: Build & verify AUR package (arch-up)
+        run: |
+          TAG_VER="${GITHUB_REF_NAME#v}"
+          TAR_URL="https://github.com/${GITHUB_REPOSITORY}/archive/refs/tags/${GITHUB_REF_NAME}.tar.gz"
+          curl -fsSL "$TAR_URL" -o /tmp/release.tar.gz
+          SUM="$(sha256sum /tmp/release.tar.gz | awk '{print $1}')"
+
+          useradd -m builder
+          mkdir -p /tmp/aur-pkg
+          cp packaging/arch-up/PKGBUILD /tmp/aur-pkg/PKGBUILD
+          cp /tmp/release.tar.gz "/tmp/aur-pkg/arch-up-${TAG_VER}.tar.gz"
+          sed -i "s/^pkgver=.*/pkgver=${TAG_VER}/" /tmp/aur-pkg/PKGBUILD
+          sed -i "s/^pkgrel=.*/pkgrel=1/" /tmp/aur-pkg/PKGBUILD
+          sed -i "s/^sha256sums=.*/sha256sums=('${SUM}')/" /tmp/aur-pkg/PKGBUILD
+          chown -R builder:builder /tmp/aur-pkg
+
+          su - builder -c "cd /tmp/aur-pkg && makepkg --printsrcinfo > .SRCINFO && makepkg -f --noconfirm"
+
+      - name: Publish arch-up to AUR (when AUR_SSH_PRIVATE_KEY secret is set)
+        env:
+          AUR_SSH_PRIVATE_KEY: ${{ secrets.AUR_SSH_PRIVATE_KEY }}
+          AUR_GIT_NAME: ${{ secrets.AUR_GIT_NAME || 'johnpapa38' }}
+          AUR_GIT_EMAIL: ${{ secrets.AUR_GIT_EMAIL || 'johnpapa38@users.noreply.github.com' }}
+        run: |
+          if [[ -z "$AUR_SSH_PRIVATE_KEY" ]]; then
+            echo ":: Skipping AUR publish (set AUR_SSH_PRIVATE_KEY repo secret to enable)."
+            exit 0
+          fi
+          TAG_VER="${GITHUB_REF_NAME#v}"
+          mkdir -p ~/.ssh
+          chmod 700 ~/.ssh
+          printf '%s\n' "$AUR_SSH_PRIVATE_KEY" > ~/.ssh/aur
+          chmod 600 ~/.ssh/aur
+          ssh-keyscan -t ed25519 aur.archlinux.org >> ~/.ssh/known_hosts 2>/dev/null
+
+          export GIT_SSH_COMMAND="ssh -i ~/.ssh/aur -o IdentitiesOnly=yes"
+          git clone ssh://aur@aur.archlinux.org/arch-up.git /tmp/aur-repo
+          cp /tmp/aur-pkg/PKGBUILD /tmp/aur-pkg/.SRCINFO /tmp/aur-repo/
+
+          cd /tmp/aur-repo
+          git config user.name "$AUR_GIT_NAME"
+          git config user.email "$AUR_GIT_EMAIL"
+          git add PKGBUILD .SRCINFO
+          if ! git diff --cached --quiet; then
+            git commit -m "Release arch-up ${TAG_VER}"
+            git push origin master
+          fi

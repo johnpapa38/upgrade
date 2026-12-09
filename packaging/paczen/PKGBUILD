@@ -1,10 +1,10 @@
 # Maintainer: johnpapa38 <johnpapa38@users.noreply.github.com>
-pkgname=arch-up
-pkgver=3.3.1
+pkgname=paczen
+pkgver=3.4.0
 pkgrel=1
-pkgdesc="Zero-prompt Arch updater (repos, AUR, Flatpak, Snap, cleanup & health) via 'up'"
+pkgdesc="Zero-stress Arch updater, self-healer & health auditor (repos, AUR, Flatpak, Snap, boot & reboot) via 'paczen' / 'up'"
 arch=('x86_64' 'aarch64')
-url="https://github.com/johnpapa38/upgrade"
+url="https://github.com/johnpapa38/paczen"
 license=('MIT')
 depends=('pacman' 'curl' 'sudo')
 optdepends=(
@@ -24,23 +24,24 @@ optdepends=(
   'timeshift: pre-upgrade system snapshots'
   'libnotify: desktop completion notifications via notify-send'
 )
-provides=('upgrade')
-conflicts=('upgrade' 'up')
+provides=('paczen' 'arch-up')
+conflicts=('paczen-git' 'arch-up' 'up')
+replaces=('arch-up')
 source=("$pkgname-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz")
 sha256sums=('4fd80a7d99a768cef855ff66ca3737791d245489bfa88a470ab34e372baad5d0')
 
 build() {
-  cd "upgrade-$pkgver"
+  cd "paczen-$pkgver"
   make
 }
 
 check() {
-  cd "upgrade-$pkgver"
+  cd "paczen-$pkgver"
   ASAN_OPTIONS=detect_leaks=0 make test
 }
 
 package() {
-  cd "upgrade-$pkgver"
+  cd "paczen-$pkgver"
   make DESTDIR="$pkgdir" PREFIX=/usr install
   install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
 }

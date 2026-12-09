@@ -26,7 +26,7 @@ static void usage(const char *prog) {
       "  --color=MODE           Color output: auto | always | never (honors NO_COLOR)\n"
       "  -v, --version          Show version\n"
       "  -h, --help             Show this help\n"
-      "\nConfig files: /etc/upgrade.conf and ~/.config/upgrade.conf\n",
+      "\nConfig files: /etc/paczen.conf and ~/.config/paczen.conf\n",
       prog);
 }
 
@@ -267,7 +267,7 @@ int main(int argc, char *argv[]) {
     } else if (strcmp(arg, "--boot-check") == 0) {
       boot_check_only = 1;
     } else if (strcmp(arg, "-v") == 0 || strcmp(arg, "--version") == 0) {
-      printf("upgrade %s\n", UPGRADE_VERSION);
+      printf("paczen %s\n", UPGRADE_VERSION);
       return EXIT_SUCCESS;
     } else if (strcmp(arg, "-h") == 0 || strcmp(arg, "--help") == 0) {
       usage(argv[0]);
@@ -535,7 +535,7 @@ int main(int argc, char *argv[]) {
   if (tx_rc != 0) {
     fprintf(stderr, CLR_RED ":: Upgrade failed.\n" CLR_RESET);
     if (cfg.notify)
-      notify_desktop("Arch upgrade failed",
+      notify_desktop("paczen: upgrade failed",
                      "Package transaction failed — check terminal output.", 1);
     return EXIT_FAILURE;
   }
@@ -711,7 +711,7 @@ int main(int argc, char *argv[]) {
                : rst.level == REBOOT_RECOMMENDED ? " — reboot recommended"
                                                  : "");
     }
-    notify_desktop("Arch upgrade complete", nbody,
+    notify_desktop("paczen: upgrade complete", nbody,
                    health_warnings > 0 || rst.level == REBOOT_REQUIRED);
   }
 

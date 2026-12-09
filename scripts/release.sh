@@ -1,14 +1,14 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# One-command release & AUR publish helper for upgrade / arch-up.
+# One-command release & AUR publish helper for paczen.
 # Usage:
 #   ./scripts/release.sh [--push] [--aur]
 #
 # Without flags, runs full tests, verifies tag/version consistency, and prints
 # the exact push commands. With --push, commits/tags and pushes to GitHub; with
 # --aur, fetches the tagged tarball checksum, updates PKGBUILD + .SRCINFO,
-# test-builds with makepkg, and pushes arch-up to aur.archlinux.org.
+# test-builds with makepkg, and pushes paczen to aur.archlinux.org.
 
 DO_PUSH=0
 DO_AUR=0
@@ -51,7 +51,7 @@ if [[ $DO_PUSH -eq 1 ]]; then
 fi
 
 if [[ $DO_AUR -eq 1 ]]; then
-  TAR_URL="https://github.com/johnpapa38/upgrade/archive/refs/tags/${TAG}.tar.gz"
+  TAR_URL="https://github.com/johnpapa38/paczen/archive/refs/tags/${TAG}.tar.gz"
   TMPDIR="$(mktemp -d)"
   trap 'rm -rf "$TMPDIR"' EXIT
 
@@ -60,34 +60,34 @@ if [[ $DO_AUR -eq 1 ]]; then
   SUM="$(sha256sum "$TMPDIR/release.tar.gz" | awk '{print $1}')"
   echo ":: sha256sum = ${SUM}"
 
-  sed -i "s/^pkgver=.*/pkgver=${VER}/" packaging/arch-up/PKGBUILD
-  sed -i "s/^pkgrel=.*/pkgrel=1/" packaging/arch-up/PKGBUILD
-  sed -i "s/^sha256sums=.*/sha256sums=('${SUM}')/" packaging/arch-up/PKGBUILD
+  sed -i "s/^pkgver=.*/pkgver=${VER}/" packaging/paczen/PKGBUILD
+  sed -i "s/^pkgrel=.*/pkgrel=1/" packaging/paczen/PKGBUILD
+  sed -i "s/^sha256sums=.*/sha256sums=('${SUM}')/" packaging/paczen/PKGBUILD
 
   (
-    cd packaging/arch-up
+    cd packaging/paczen
     makepkg --printsrcinfo > .SRCINFO
     cp PKGBUILD .SRCINFO "$TMPDIR/"
   )
-  cp "$TMPDIR/release.tar.gz" "$TMPDIR/arch-up-${VER}.tar.gz"
+  cp "$TMPDIR/release.tar.gz" "$TMPDIR/paczen-${VER}.tar.gz"
 
   echo ":: Test-building AUR package with makepkg..."
   (cd "$TMPDIR" && makepkg -f --noconfirm)
 
-  echo ":: Pushing arch-up ${VER} to AUR..."
+  echo ":: Pushing paczen ${VER} to AUR..."
   AUR_KEY="${AUR_SSH_KEY:-$HOME/.ssh/aur}"
   export GIT_SSH_COMMAND="ssh -i ${AUR_KEY} -o IdentitiesOnly=yes"
-  git clone ssh://aur@aur.archlinux.org/arch-up.git "$TMPDIR/aur-repo"
-  cp packaging/arch-up/PKGBUILD packaging/arch-up/.SRCINFO "$TMPDIR/aur-repo/"
+  git clone ssh://aur@aur.archlinux.org/paczen.git "$TMPDIR/aur-repo"
+  cp packaging/paczen/PKGBUILD packaging/paczen/.SRCINFO "$TMPDIR/aur-repo/"
   (
     cd "$TMPDIR/aur-repo"
     git add PKGBUILD .SRCINFO
     if ! git diff --cached --quiet; then
-      git commit -m "Release arch-up ${VER}"
+      git commit -m "Release paczen ${VER}"
       git push origin master
     else
       echo ":: AUR repo already up to date."
     fi
   )
-  echo ":: Published arch-up ${VER} to AUR!"
+  echo ":: Published paczen ${VER} to AUR!"
 fi

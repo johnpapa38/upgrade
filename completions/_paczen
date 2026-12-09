@@ -1,4 +1,4 @@
-#compdef upgrade up
+#compdef paczen up
 
 _arguments -s \
   '(-c --check)'{-c,--check}'[Read-only preview of pending updates and system health]' \

@@ -815,6 +815,7 @@ static void load_config_file(const char *path, struct upgrade_cfg *cfg) {
 
 void load_user_config(struct upgrade_cfg *cfg) {
   load_config_file("/etc/upgrade.conf", cfg);
+  load_config_file("/etc/paczen.conf", cfg);
 
   const char *xdg = getenv("XDG_CONFIG_HOME");
   const char *home = getenv("HOME");
@@ -823,8 +824,14 @@ void load_user_config(struct upgrade_cfg *cfg) {
     if (snprintf(path, sizeof(path), "%s/upgrade.conf", xdg) <
         (int)sizeof(path))
       load_config_file(path, cfg);
+    if (snprintf(path, sizeof(path), "%s/paczen.conf", xdg) <
+        (int)sizeof(path))
+      load_config_file(path, cfg);
   } else if (home && home[0] == '/') {
     if (snprintf(path, sizeof(path), "%s/.config/upgrade.conf", home) <
+        (int)sizeof(path))
+      load_config_file(path, cfg);
+    if (snprintf(path, sizeof(path), "%s/.config/paczen.conf", home) <
         (int)sizeof(path))
       load_config_file(path, cfg);
   }
@@ -970,7 +977,7 @@ void start_sleep_inhibitor(void) {
     }
     char *const argv[] = {"systemd-inhibit",
                           "--what=shutdown:sleep:idle",
-                          "--who=upgrade",
+                          "--who=paczen",
                           "--why=Arch Linux system upgrade in progress",
                           "--mode=block",
                           "cat",
@@ -997,7 +1004,7 @@ void notify_desktop(const char *title, const char *body, int urgent) {
   int rc = -1;
   char *const argv[] = {"notify-send",
                         "-a",
-                        "upgrade",
+                        "paczen",
                         "-u",
                         urgent ? "critical" : "normal",
                         (char *)title,

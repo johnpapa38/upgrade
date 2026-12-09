@@ -299,7 +299,7 @@ static int get_rebuild_state_path(char *out, size_t out_sz, int create_dirs) {
   }
 
   char dir[PATH_MAX];
-  if (snprintf(dir, sizeof(dir), "%s/upgrade", base) >= (int)sizeof(dir))
+  if (snprintf(dir, sizeof(dir), "%s/paczen", base) >= (int)sizeof(dir))
     return -1;
   if (create_dirs && mkdir(dir, 0755) != 0 && errno != EEXIST)
     return -1;
@@ -1312,7 +1312,7 @@ static int strip_dead_loader_default(const char *esp, const char *dead_val) {
           (int)sizeof(lpath) ||
       snprintf(bpath, sizeof(bpath), "%s/loader/loader.conf.bak", esp) >=
           (int)sizeof(bpath) ||
-      snprintf(tpath, sizeof(tpath), "%s/loader/loader.conf.upgrade-tmp", esp) >=
+      snprintf(tpath, sizeof(tpath), "%s/loader/loader.conf.paczen-tmp", esp) >=
           (int)sizeof(tpath))
     return -1;
 
@@ -2051,7 +2051,7 @@ void pre_upgrade_snapshot(int check_only) {
     char *const cmd[] = {"sudo",    "snapper",   "--config",
                          "root",    "create",    "--type",
                          "single",  "--cleanup-algorithm", "number",
-                         "--description", "upgrade: pre-upgrade", NULL};
+                         "--description", "paczen: pre-upgrade", NULL};
     if (run_cmd(cmd) != 0)
       printf(CLR_YELLOW "[!] Snapshot failed — continuing without a rollback "
                         "point.\n" CLR_RESET);
@@ -2067,7 +2067,7 @@ void pre_upgrade_snapshot(int check_only) {
     }
     printf(CLR_CYAN ":: Creating pre-upgrade Timeshift snapshot...\n" CLR_RESET);
     char *const cmd[] = {"sudo",     "timeshift", "--create",
-                         "--comments", "upgrade: pre-upgrade", "--scripted",
+                         "--comments", "paczen: pre-upgrade", "--scripted",
                          NULL};
     if (run_cmd(cmd) != 0)
       printf(CLR_YELLOW "[!] Timeshift snapshot failed — continuing.\n"

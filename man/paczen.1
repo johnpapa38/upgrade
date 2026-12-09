@@ -1,14 +1,14 @@
-.TH UPGRADE 1 "2026-12-10" "upgrade 3.3.1" "User Commands"
+.TH PACZEN 1 "2026-12-10" "paczen 3.4.0" "User Commands"
 .SH NAME
-upgrade, up \- zero-prompt Arch Linux system updater and health auditor
+paczen, up \- zero-stress Arch Linux system updater, self-healer, and health auditor
 .SH SYNOPSIS
-.B upgrade
+.B paczen
 .RI [ OPTIONS ]
 .br
 .B up
 .RI [ OPTIONS ]
 .SH DESCRIPTION
-.B upgrade
+.B paczen
 (also installed via the
 .B up
 symlink) synchronizes and upgrades official Arch Linux repositories, AUR packages
@@ -31,7 +31,7 @@ automatically after prompting at most once.
 .BR \-c ", " \-\-check
 Read-only preview of pending repo, AUR, Flatpak, and Snap updates, Arch Linux
 News, and system/hardware health checks. Uses a private sync database under
-.I ${TMPDIR:-/tmp}/upgrade-db-$UID
+.I ${TMPDIR:-/tmp}/paczen-db-$UID
 without modifying system databases.
 .TP
 .BR \-y ", " \-\-yes
@@ -112,7 +112,7 @@ Print version information and exit.
 Print usage information and exit.
 .SH FILES
 .TP
-.IR /etc/upgrade.conf ", " ~/.config/upgrade.conf
+.IR /etc/paczen.conf ", " ~/.config/paczen.conf
 Optional key = value configuration files (e.g.
 .BR "reboot = auto" ,
 .BR "reboot_delay = 10" ,
@@ -130,7 +130,7 @@ Backup written before
 .B reflector
 refreshes an outdated or empty mirrorlist.
 .TP
-.I ~/.local/state/upgrade/unfixable-rebuilds
+.I ~/.local/state/paczen/unfixable-rebuilds
 Tracks foreign packages that remained flagged by
 .B checkrebuild
 immediately after a rebuild so identical broken versions are not rebuilt on

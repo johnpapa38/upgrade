@@ -1,6 +1,6 @@
-# fish completion for upgrade / up
+# fish completion for paczen / up
 
-for cmd in upgrade up
+for cmd in paczen up
   complete -c $cmd -f
   complete -c $cmd -s c -l check -d 'Read-only preview of pending updates and system health'
   complete -c $cmd -s y -l yes -d 'Skip interactive confirmation prompts'

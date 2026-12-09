@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-BIN="${1:-./upgrade}"
+BIN="${1:-./paczen}"
 ESC=$'\033'
 
 fail() {
@@ -11,14 +11,14 @@ fail() {
 
 # 1. Version & help
 ver="$("$BIN" -v)"
-[[ "$ver" =~ ^upgrade\ [0-9]+\.[0-9]+\.[0-9]+$ ]] || fail "unexpected -v output: $ver"
+[[ "$ver" =~ ^paczen\ [0-9]+\.[0-9]+\.[0-9]+$ ]] || fail "unexpected -v output: $ver"
 ver_long="$("$BIN" --version)"
 [[ "$ver" == "$ver_long" ]] || fail "-v and --version mismatch"
 
 help_out="$("$BIN" --help)"
 grep -q -- "--reboot" <<<"$help_out" || fail "--help missing --reboot"
 grep -q -- "--cancel-reboot" <<<"$help_out" || fail "--help missing --cancel-reboot"
-grep -q -- "upgrade.conf" <<<"$help_out" || fail "--help missing upgrade.conf"
+grep -q -- "paczen.conf" <<<"$help_out" || fail "--help missing paczen.conf"
 
 # 2. Invalid arguments must fail cleanly with zero ANSI escapes when piped
 for bad in "--bogus-flag" "--reboot=invalid" "--reboot-delay=999" "--reboot-delay=-1" "--color=rainbow" "-c --clean-cache"; do
@@ -57,7 +57,7 @@ set -e
 # 5. Config loading from XDG_CONFIG_HOME
 tmpdir="$(mktemp -d)"
 trap 'rm -rf "$tmpdir"' EXIT
-cat >"$tmpdir/upgrade.conf" <<'EOF'
+cat >"$tmpdir/paczen.conf" <<'EOF'
 reboot = soft
 reboot_delay = 5
 keep_cache = 3
@@ -67,4 +67,4 @@ EOF
 out_cfg="$(XDG_CONFIG_HOME="$tmpdir" "$BIN" --version)"
 [[ "$out_cfg" == "$ver" ]] || fail "XDG_CONFIG_HOME run failed"
 
-echo "All upgrade CLI integration tests passed!"
+echo "All paczen CLI integration tests passed!"

@@ -281,7 +281,7 @@ static void warn_active_sessions_and_inhibitors(void) {
         char line[256];
         snprintf(line, sizeof(line), "%.*s",
                  len >= sizeof(line) ? (int)sizeof(line) - 1 : (int)len, p);
-        if (strstr(line, "shutdown") && !strstr(line, "upgrade")) {
+        if (strstr(line, "shutdown") && !strstr(line, "paczen")) {
           printf(CLR_YELLOW
                  "    Notice: External shutdown inhibitor active: %s\n"
                  CLR_RESET,
@@ -403,10 +403,10 @@ static int execute_reboot_action(int action, int schedule_min) {
            schedule_min);
     int rc = (geteuid() == 0)
                  ? run_cmd((char *const[]){"shutdown", "-r", when,
-                                           "upgrade: system reboot scheduled",
+                                           "paczen: system reboot scheduled",
                                            NULL})
                  : run_cmd((char *const[]){"sudo", "shutdown", "-r", when,
-                                           "upgrade: system reboot scheduled",
+                                           "paczen: system reboot scheduled",
                                            NULL});
     return rc == 0 ? 0 : -1;
   }
@@ -661,7 +661,8 @@ void check_stale_libs_detailed(struct stale_summary *out) {
     fclose(sf);
   }
   int is_upgrade_self =
-      (strcmp(self_comm, "upgrade") == 0 || strcmp(self_comm, "up") == 0);
+      (strcmp(self_comm, "paczen") == 0 || strcmp(self_comm, "up") == 0 ||
+       strcmp(self_comm, "upgrade") == 0);
 
   while ((ent = readdir(proc)) != NULL) {
     if (!isdigit((unsigned char)ent->d_name[0]))
@@ -726,7 +727,8 @@ void check_stale_libs_detailed(struct stale_summary *out) {
 
       if ((self_comm[0] != '\0' && strcmp(comm, self_comm) == 0) ||
           (is_upgrade_self &&
-           (strcmp(comm, "upgrade") == 0 || strcmp(comm, "up") == 0)))
+           (strcmp(comm, "paczen") == 0 || strcmp(comm, "up") == 0 ||
+            strcmp(comm, "upgrade") == 0)))
         continue;
 
       char unit[128] = "";

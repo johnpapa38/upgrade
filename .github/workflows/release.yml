@@ -44,7 +44,7 @@ jobs:
             exit 1
           fi
 
-      - name: Build & verify AUR package (arch-up)
+      - name: Build & verify AUR package (paczen)
         run: |
           TAG_VER="${GITHUB_REF_NAME#v}"
           TAR_URL="https://github.com/${GITHUB_REPOSITORY}/archive/refs/tags/${GITHUB_REF_NAME}.tar.gz"
@@ -53,8 +53,8 @@ jobs:
 
           useradd -m builder
           mkdir -p /tmp/aur-pkg
-          cp packaging/arch-up/PKGBUILD /tmp/aur-pkg/PKGBUILD
-          cp /tmp/release.tar.gz "/tmp/aur-pkg/arch-up-${TAG_VER}.tar.gz"
+          cp packaging/paczen/PKGBUILD /tmp/aur-pkg/PKGBUILD
+          cp /tmp/release.tar.gz "/tmp/aur-pkg/paczen-${TAG_VER}.tar.gz"
           sed -i "s/^pkgver=.*/pkgver=${TAG_VER}/" /tmp/aur-pkg/PKGBUILD
           sed -i "s/^pkgrel=.*/pkgrel=1/" /tmp/aur-pkg/PKGBUILD
           sed -i "s/^sha256sums=.*/sha256sums=('${SUM}')/" /tmp/aur-pkg/PKGBUILD
@@ -62,7 +62,7 @@ jobs:
 
           su - builder -c "cd /tmp/aur-pkg && makepkg --printsrcinfo > .SRCINFO && makepkg -f --noconfirm"
 
-      - name: Publish arch-up to AUR (when AUR_SSH_PRIVATE_KEY secret is set)
+      - name: Publish paczen to AUR (when AUR_SSH_PRIVATE_KEY secret is set)
         env:
           AUR_SSH_PRIVATE_KEY: ${{ secrets.AUR_SSH_PRIVATE_KEY }}
           AUR_GIT_NAME: ${{ secrets.AUR_GIT_NAME || 'johnpapa38' }}
@@ -80,7 +80,7 @@ jobs:
           ssh-keyscan -t ed25519 aur.archlinux.org >> ~/.ssh/known_hosts 2>/dev/null
 
           export GIT_SSH_COMMAND="ssh -i ~/.ssh/aur -o IdentitiesOnly=yes"
-          git clone ssh://aur@aur.archlinux.org/arch-up.git /tmp/aur-repo
+          git clone ssh://aur@aur.archlinux.org/paczen.git /tmp/aur-repo
           cp /tmp/aur-pkg/PKGBUILD /tmp/aur-pkg/.SRCINFO /tmp/aur-repo/
 
           cd /tmp/aur-repo
@@ -88,6 +88,6 @@ jobs:
           git config user.email "$AUR_GIT_EMAIL"
           git add PKGBUILD .SRCINFO
           if ! git diff --cached --quiet; then
-            git commit -m "Release arch-up ${TAG_VER}"
+            git commit -m "Release paczen ${TAG_VER}"
             git push origin master
           fi

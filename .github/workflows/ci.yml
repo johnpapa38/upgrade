@@ -22,15 +22,15 @@ jobs:
       - name: Build debug binary and smoke-check CLI
         run: |
           make debug
-          ASAN_OPTIONS=detect_leaks=0 ./upgrade -v
-          ASAN_OPTIONS=detect_leaks=0 ./upgrade -h
+          ASAN_OPTIONS=detect_leaks=0 ./paczen -v
+          ASAN_OPTIONS=detect_leaks=0 ./paczen -h
       - name: Verify staged install
         run: |
           make clean && make
           make DESTDIR=/tmp/pkg PREFIX=/usr install
-          test -x /tmp/pkg/usr/bin/upgrade
+          test -x /tmp/pkg/usr/bin/paczen
           test -L /tmp/pkg/usr/bin/up
-          test -f /tmp/pkg/usr/share/man/man1/upgrade.1
-          test -f /tmp/pkg/usr/share/bash-completion/completions/upgrade
-          test -f /tmp/pkg/usr/share/zsh/site-functions/_upgrade
-          test -f /tmp/pkg/usr/share/fish/vendor_completions.d/upgrade.fish
+          test -f /tmp/pkg/usr/share/man/man1/paczen.1
+          test -f /tmp/pkg/usr/share/bash-completion/completions/paczen
+          test -f /tmp/pkg/usr/share/zsh/site-functions/_paczen
+          test -f /tmp/pkg/usr/share/fish/vendor_completions.d/paczen.fish

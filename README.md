@@ -1,13 +1,13 @@
-# upgrade
+# paczen
 
-One command to keep an Arch Linux system fully up to date: official repos, AUR, Flatpak and Snap. It cleans up afterwards and finishes with a health report.
+Zero-stress Arch Linux maintenance in one command (`paczen` or `up`): updates official repos, AUR, Flatpak, Snap, and LVFS firmware, self-heals common breakage, sweeps caches, audits hardware & boot integrity, and safely manages reboots.
 
-`upgrade` is a small C program built on **libalpm** (the library behind pacman) and **libcurl**. It figures out what your system has and runs only the steps that apply. It works on plain Arch, EndeavourOS, Manjaro-style setups, with or without an AUR helper.
+`paczen` is a ~200 KB pure C binary built directly on **libalpm** (the library behind pacman) and **libcurl** — zero Python, Rust, or shell-script bloat. It detects what your system uses and runs only the steps that apply across plain Arch, EndeavourOS, CachyOS, and Manjaro-style setups.
 
 ## Features
 
 - **Pre-upgrade report, no root needed**
-  - Downloads fresh copies of the sync databases into a private folder you own (`/tmp/upgrade-db-<uid>`). Your system's pacman databases are never touched.
+  - Downloads fresh copies of the sync databases into a private folder you own (`/tmp/paczen-db-<uid>`). Your system's pacman databases are never touched.
   - Lists pending repo updates and checks every foreign package against the AUR RPC v5 API, plus previews pending Flatpak and Snap updates in `-c` mode.
   - Audits `/etc/pacman.d/mirrorlist` (active servers, age, unmerged `.pacnew`) and sync DB staleness.
   - Checks the official **Arch Linux News** feed (`archlinux.org/feeds/news/`) and warns if any advisory was posted since your last upgrade.
@@ -16,7 +16,7 @@ One command to keep an Arch Linux system fully up to date: official repos, AUR, 
 - **Asks for sudo once**
   - Uses your existing sudo login if it's still valid, otherwise asks for your password a single time.
   - Keeps the login fresh in the background, so long AUR builds never stop to ask again.
-  - The password is handled entirely by `sudo`; `upgrade` never sees or stores it.
+  - The password is handled entirely by `sudo`; `paczen` never sees or stores it.
 - **Upgrades everything smoothly**
   - Pre-flight internet check (probing your active mirror first, plus `archlinux.org`), low-battery protection before touching packages, active-process stale `/var/lib/pacman/db.lck` detection (re-verified right before removal), and `systemd-inhibit` sleep/shutdown locking during the transaction
   - Refreshes `/etc/pacman.d/mirrorlist` via `reflector` (honoring `/etc/xdg/reflector/reflector.conf` when present and saving a `.bak` backup) when mirrors are missing, `.pacnew`, or older than 30 days
@@ -24,7 +24,7 @@ One command to keep an Arch Linux system fully up to date: official repos, AUR, 
   - Updates Flatpak (system and user installations), Snap, and optional LVFS firmware (`--firmware`, on AC power only)
 - **Cleans up, repairs & restarts natively**
   - Rebuilds outdated foreign/AUR packages automatically when `checkrebuild` (`rebuild-detector`) flags broken shared-library links (and remembers unfixable broken PKGBUILDs/prebuilts until fixed)
-  - Runs `dkms autoinstall` automatically during upgrades if any DKMS module is unbuilt, and keeps `systemd-boot` synced on the ESP via `bootctl update --graceful`
+  - Runs `dkms autoinstall` automatically during upgrades if any DKMS module is unbuilt, keeps `systemd-boot` synced (`bootctl update --graceful`), prunes orphaned BLS kernel boot entries left behind by broken hooks, and repairs stale `loader.conf` `default` targets
   - Reloads system and `--user` systemd daemon units, auto-restarts safe background services holding stale libraries (skipping D-Bus, logind, display managers, network/SSH, desktop/audio, and containers), and enables `fstrim.timer` on internal SSDs (unless masked or `discard` is mounted)
   - Removes orphaned dependencies directly via `libalpm` (with a safety confirmation guard if >25 orphans appear at once)
   - Trims both the pacman cache and `~/.cache/yay` / `~/.cache/paru/clone` built `.pkg.tar*` archives (keeps the last 2 versions of installed packages by default, drops uninstalled, sweeps leftover `download-*` sandbox folders, leaves `PKGBUILD`s / git clones untouched)
@@ -32,9 +32,9 @@ One command to keep an Arch Linux system fully up to date: official repos, AUR, 
   - Removes unused Flatpak runtimes
 - **Smart, safety-gated reboot control**
   - Distinguishes **kernel replacement** (`REBOOT_REQUIRED`, catching leftover DKMS dirs and `kernel-modules-hook`), **firmware/microcode/GPU driver updates** (`REBOOT_RECOMMENDED`, full reboot), and **userspace-only core updates** (`systemd`, `glibc`, `dbus`, `mesa` — eligible for ~3-second `systemctl soft-reboot`)
-  - Hard safety gates automatically block reboots if boot integrity (`vmlinuz`/initramfs/UKI/BLS Type #1), DKMS, or `pacman -Dkq` report errors
+  - Hard safety gates automatically block reboots if boot integrity (`vmlinuz`/initramfs/UKI/BLS Type #1), `systemd-boot` default entry verification, DKMS, or `pacman -Dkq` report errors
   - Supports interactive single-key control (`--reboot=ask`, default on TTY), hands-free countdown auto-reboot (`-r` / `--reboot=auto`, `--reboot=recommended`, `--reboot=soft`), scheduled reboot (`--reboot=schedule` / `--reboot=+5`, cancelled with `up --cancel-reboot`), or `--no-reboot`
-  - Optional `~/.config/upgrade.conf` / `/etc/upgrade.conf` for persistent defaults, plus desktop completion notifications (`notify-send`) and clean piped logs (`NO_COLOR` / auto-stripped ANSI when non-TTY)
+  - Optional `~/.config/paczen.conf` / `/etc/paczen.conf` for persistent defaults, plus desktop completion notifications (`notify-send`) and clean piped logs (`NO_COLOR` / auto-stripped ANSI when non-TTY)
 - **Pre-upgrade snapshots & package consistency**
   - Creates a rollback snapshot before package transactions via `snapper` or `timeshift` (or integrates automatically with `snap-pac` ALPM hooks)
   - Upgradable vulnerability and CVE audit via `arch-audit` (when installed)
@@ -70,12 +70,20 @@ One command to keep an Arch Linux system fully up to date: official repos, AUR, 
 
 ## Build & install
 
+### From AUR
+
+```sh
+yay -S paczen              # or: paru -S paczen
+```
+
+### From source
+
 ```sh
 sudo pacman -S --needed base-devel
-git clone https://github.com/johnpapa38/upgrade.git
-cd upgrade
+git clone https://github.com/johnpapa38/paczen.git
+cd paczen
 make
-sudo make install          # installs /usr/local/bin/upgrade and 'up' symlink
+sudo make install          # installs /usr/local/bin/paczen and 'up' symlink
 ```
 
 Uninstall with `sudo make uninstall`. Change the install location with `PREFIX`, e.g. `make install PREFIX=$HOME/.local` (no sudo needed).
@@ -83,7 +91,7 @@ Uninstall with `sudo make uninstall`. Change the install location with `PREFIX`,
 ## Usage
 
 ```sh
-up                        # update everything, clean caches, check health, prompt if reboot needed
+up                        # (or `paczen`) update everything, clean caches, check health, prompt if reboot needed
 up -c                     # read-only preview of updates and system health
 up -y                     # skip interactive confirmations (Arch News, low battery, large orphan sets)
 up -r                     # auto-reboot with 15s cancellable countdown if kernel was updated
@@ -98,7 +106,7 @@ up -v                     # show version
 up -h                     # show help
 ```
 
-### Optional config (`~/.config/upgrade.conf` or `/etc/upgrade.conf`)
+### Optional config (`~/.config/paczen.conf` or `/etc/paczen.conf`)
 
 ```ini
 reboot = auto           # ask | auto | recommended | soft | schedule | +5 | never
@@ -115,7 +123,7 @@ CLI flags always override config file settings. Exit codes: `0` healthy, `1` upg
 
 Run `make test` to execute the sanitizer-enabled unit tests.
 
-Run it as your **normal user**, not as root and not with `sudo upgrade`. AUR helpers and `makepkg` refuse to build as root. `up` asks for `sudo` once and keeps it alive for the steps that need it.
+Run it as your **normal user**, not as root and not with `sudo paczen`. AUR helpers and `makepkg` refuse to build as root. `paczen` / `up` asks for `sudo` once and keeps it alive for the steps that need it.
 
 ### What a run looks like
 
@@ -157,7 +165,7 @@ Steps for tools you don't have installed are skipped silently.
 - **100% automatic once `sudo` is entered:** `up` passes `--noconfirm --ask=4` (`ALPM_QUESTION_CONFLICT_PKG`) to pacman/yay/paru and `-y` to Flatpak so replacements happen automatically without prompting. If an update fails due to keys or a flaky AUR build, `up` refreshes `archlinux-keyring` and falls back to upgrading official packages cleanly; AUR packages flagged by `checkrebuild` are rebuilt automatically (and reported if manual intervention is needed). Read the [Arch news](https://archlinux.org/news/) (checked automatically before upgrading) if an advisory appears.
 - **No signature checks in the report:** the copies of the databases used by `-c` and the pre-upgrade report aren't signature-checked, because root's keyring can't be used without root. They are only used for displaying updates. The real upgrade runs pacman as root with full signature checks.
 - **Privacy:** the AUR check sends the names of your foreign (non-repo) packages to `aur.archlinux.org`.
-- **Logging:** output stays in the correct order when piped, e.g. `upgrade | tee ~/upgrade.log`.
+- **Logging:** output stays in the correct order (with ANSI colors stripped automatically) when piped, e.g. `paczen | tee ~/paczen.log`.
 
 ## License
 

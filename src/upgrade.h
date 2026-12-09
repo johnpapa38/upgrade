@@ -30,7 +30,7 @@
 #include <time.h>
 #include <unistd.h>
 
-#define UPGRADE_VERSION "3.3.1"
+#define UPGRADE_VERSION "3.4.0"
 
 // ANSI escape sequences for terminal color output
 #define CLR_CYAN "\033[1;36m"

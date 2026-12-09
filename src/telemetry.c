@@ -497,7 +497,7 @@ static size_t audit_aur_packages(CURL *curl, struct foreign_pkg *pkgs,
     return 0;
 
   curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, write_cb);
-  curl_easy_setopt(curl, CURLOPT_USERAGENT, "upgrade-alpm/" UPGRADE_VERSION);
+  curl_easy_setopt(curl, CURLOPT_USERAGENT, "paczen-alpm/" UPGRADE_VERSION);
   curl_easy_setopt(curl, CURLOPT_ACCEPT_ENCODING, ""); // Enable gzip/deflate
   curl_easy_setopt(curl, CURLOPT_TIMEOUT, 10L);
 
@@ -853,7 +853,7 @@ static size_t check_arch_news(CURL *curl) {
   resp.data[0] = '\0';
 
   curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, write_cb);
-  curl_easy_setopt(curl, CURLOPT_USERAGENT, "upgrade-alpm/" UPGRADE_VERSION);
+  curl_easy_setopt(curl, CURLOPT_USERAGENT, "paczen-alpm/" UPGRADE_VERSION);
   curl_easy_setopt(curl, CURLOPT_ACCEPT_ENCODING, "");
   curl_easy_setopt(curl, CURLOPT_TIMEOUT, 6L);
   curl_easy_setopt(curl, CURLOPT_URL, "https://archlinux.org/feeds/news/");
@@ -1054,7 +1054,7 @@ static void seed_sync_db(const char *src, const char *dst) {
     return;
 
   char part[PATH_MAX];
-  if (snprintf(part, sizeof(part), "%s.upgrade-tmp", dst) >= (int)sizeof(part))
+  if (snprintf(part, sizeof(part), "%s.paczen-tmp", dst) >= (int)sizeof(part))
     return;
 
   FILE *in = fopen(src, "rb");
@@ -1091,8 +1091,8 @@ static void seed_sync_db(const char *src, const char *dst) {
 }
 
 // Prepares a private, user-owned dbpath (same trick as checkupdates):
-//   ${TMPDIR:-/tmp}/upgrade-db-<uid>/local -> /var/lib/pacman/local
-//   ${TMPDIR:-/tmp}/upgrade-db-<uid>/sync/  (seeded from /var/lib/pacman/sync)
+//   ${TMPDIR:-/tmp}/paczen-db-<uid>/local -> /var/lib/pacman/local
+//   ${TMPDIR:-/tmp}/paczen-db-<uid>/sync/  (seeded from /var/lib/pacman/sync)
 // libalpm itself never checks the UID, so with a writable dbpath it can lock
 // and refresh sync DBs without root while leaving the system DBs untouched.
 // Returns 0 on success, -1 if the directory is unsafe or cannot be set up.
@@ -1102,7 +1102,7 @@ static int prepare_tmp_dbpath(char *out, size_t out_sz) {
     tmp = "/tmp";
 
   uid_t uid = getuid();
-  if (snprintf(out, out_sz, "%s/upgrade-db-%u", tmp, (unsigned)uid) >=
+  if (snprintf(out, out_sz, "%s/paczen-db-%u", tmp, (unsigned)uid) >=
       (int)out_sz)
     return -1;
   if (mkdir(out, 0700) != 0 && errno != EEXIST)

@@ -1,4 +1,4 @@
-BIN     := upgrade
+BIN     := paczen
 TEST_BIN := test_upgrade
 CLI_TEST_BIN := test_upgrade_cli
 SRC     := src/main.c \
@@ -28,7 +28,7 @@ $(BIN): $(OBJ)
 src/%.o: src/%.c $(HDR)
 	$(CC) $(CPPFLAGS) $(CFLAGS) -c -o $@ $<
 
-# Sanitizer build for development: make debug && ./upgrade -c
+# Sanitizer build for development: make debug && ./paczen -c
 debug: CFLAGS := -O1 -g -fsanitize=address,undefined -Wall -Wextra -Isrc
 debug: LDFLAGS += -fsanitize=address,undefined
 debug: clean $(BIN)
@@ -46,22 +46,22 @@ test: tests/test_upgrade.c $(SRC) $(HDR)
 install: $(BIN)
 	install -Dm755 $(BIN) $(DESTDIR)$(PREFIX)/bin/$(BIN)
 	ln -sf $(BIN) $(DESTDIR)$(PREFIX)/bin/up
-	install -Dm644 man/upgrade.1 $(DESTDIR)$(PREFIX)/share/man/man1/upgrade.1
-	ln -sf upgrade.1 $(DESTDIR)$(PREFIX)/share/man/man1/up.1
-	install -Dm644 completions/upgrade.bash $(DESTDIR)$(PREFIX)/share/bash-completion/completions/upgrade
-	ln -sf upgrade $(DESTDIR)$(PREFIX)/share/bash-completion/completions/up
-	install -Dm644 completions/_upgrade $(DESTDIR)$(PREFIX)/share/zsh/site-functions/_upgrade
-	install -Dm644 completions/upgrade.fish $(DESTDIR)$(PREFIX)/share/fish/vendor_completions.d/upgrade.fish
-	ln -sf upgrade.fish $(DESTDIR)$(PREFIX)/share/fish/vendor_completions.d/up.fish
+	install -Dm644 man/paczen.1 $(DESTDIR)$(PREFIX)/share/man/man1/paczen.1
+	ln -sf paczen.1 $(DESTDIR)$(PREFIX)/share/man/man1/up.1
+	install -Dm644 completions/paczen.bash $(DESTDIR)$(PREFIX)/share/bash-completion/completions/paczen
+	ln -sf paczen $(DESTDIR)$(PREFIX)/share/bash-completion/completions/up
+	install -Dm644 completions/_paczen $(DESTDIR)$(PREFIX)/share/zsh/site-functions/_paczen
+	install -Dm644 completions/paczen.fish $(DESTDIR)$(PREFIX)/share/fish/vendor_completions.d/paczen.fish
+	ln -sf paczen.fish $(DESTDIR)$(PREFIX)/share/fish/vendor_completions.d/up.fish
 
 uninstall:
 	rm -f $(DESTDIR)$(PREFIX)/bin/$(BIN) $(DESTDIR)$(PREFIX)/bin/up \
-		$(DESTDIR)$(PREFIX)/share/man/man1/upgrade.1 \
+		$(DESTDIR)$(PREFIX)/share/man/man1/paczen.1 \
 		$(DESTDIR)$(PREFIX)/share/man/man1/up.1 \
-		$(DESTDIR)$(PREFIX)/share/bash-completion/completions/upgrade \
+		$(DESTDIR)$(PREFIX)/share/bash-completion/completions/paczen \
 		$(DESTDIR)$(PREFIX)/share/bash-completion/completions/up \
-		$(DESTDIR)$(PREFIX)/share/zsh/site-functions/_upgrade \
-		$(DESTDIR)$(PREFIX)/share/fish/vendor_completions.d/upgrade.fish \
+		$(DESTDIR)$(PREFIX)/share/zsh/site-functions/_paczen \
+		$(DESTDIR)$(PREFIX)/share/fish/vendor_completions.d/paczen.fish \
 		$(DESTDIR)$(PREFIX)/share/fish/vendor_completions.d/up.fish
 
 clean:

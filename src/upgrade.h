@@ -9,6 +9,7 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <fnmatch.h>
 #include <glob.h>
 #include <limits.h>
 #include <poll.h>
@@ -29,7 +30,7 @@
 #include <time.h>
 #include <unistd.h>
 
-#define UPGRADE_VERSION "3.3.0"
+#define UPGRADE_VERSION "3.3.1"
 
 // ANSI escape sequences for terminal color output
 #define CLR_CYAN "\033[1;36m"
@@ -217,6 +218,10 @@ void check_flatpak_updates(void);
 void check_snap_updates(void);
 int uki_name_matches_kernel(const char *fname, const char *pkgbase,
                             const char *kver);
+int extract_bls_entry_kver(const char *machine_id, const char *linux_path,
+                           const char *version, char *kver_out,
+                           size_t kver_sz);
+int parse_loader_conf_default(const char *buf, char *out, size_t out_sz);
 int check_boot_integrity(int check_only);
 int check_bootloader_health(int check_only);
 size_t scan_pacnew_files(void);

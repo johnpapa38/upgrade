@@ -313,9 +313,10 @@ int main(int argc, char *argv[]) {
     int problems = check_boot_integrity(0);
     if (problems == -2)
       return 128 + SIGINT;
-    if (check_bootloader_health(0) == -2)
+    int bl_problems = check_bootloader_health(0);
+    if (bl_problems == -2)
       return 128 + SIGINT;
-    return problems > 0 ? 20 : EXIT_SUCCESS;
+    return (problems + bl_problems) > 0 ? 20 : EXIT_SUCCESS;
   }
 
   // Refuse to run full upgrade as root because yay/paru/makepkg must run as a
@@ -637,11 +638,13 @@ int main(int argc, char *argv[]) {
     int bp = check_boot_integrity(0);
     if (bp == -2)
       return EXIT_FAILURE;
-    if (bp > 0) {
+    int blp = check_bootloader_health(0);
+    if (blp == -2)
+      return EXIT_FAILURE;
+    if (bp + blp > 0) {
       safety_ok = 0;
       health_warnings++;
     }
-    (void)check_bootloader_health(0);
   }
 
   if (access("/var/lib/pacman/db.lck", F_OK) == 0)

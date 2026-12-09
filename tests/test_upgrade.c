@@ -353,6 +353,41 @@ static void test_capture_timeout(void) {
   assert(capture_cmd_output_timeout(slow_cmd, buf, sizeof(buf), &rc, 1) == -1);
 }
 
+static void test_bls_and_loader_conf(void) {
+  char kver[128];
+  const char *mid = "3798e01c31d449a2bc2c58d251f3d415";
+
+  assert(extract_bls_entry_kver(
+             mid, "/3798e01c31d449a2bc2c58d251f3d415/7.3.6-arch1-2/linux",
+             "7.3.6-arch1-2-fallback", kver, sizeof(kver)) == 1);
+  assert(strcmp(kver, "7.3.6-arch1-2") == 0);
+
+  assert(extract_bls_entry_kver(mid, "/vmlinuz-linux", "7.3.7-arch1-1-fallback",
+                                kver, sizeof(kver)) == 1);
+  assert(strcmp(kver, "7.3.7-arch1-1") == 0);
+
+  assert(extract_bls_entry_kver(mid, "/vmlinuz-linux", "", kver,
+                                sizeof(kver)) == 0);
+  assert(extract_bls_entry_kver(mid, "/other-machine/7.3.6-arch1-2/linux",
+                                "../bad", kver, sizeof(kver)) == 0);
+
+  char def[256];
+  const char *lc = "# comment\n"
+                   "default 3798e01c31d449a2bc2c58d251f3d415-6.16.7-arch1-1.conf\n"
+                   "timeout 5\n"
+                   "console-mode auto\n";
+  assert(parse_loader_conf_default(lc, def, sizeof(def)) == 1);
+  assert(strcmp(def,
+                "3798e01c31d449a2bc2c58d251f3d415-6.16.7-arch1-1.conf") == 0);
+
+  const char *lc2 = "default old.conf\ndefault \"@saved\"\n";
+  assert(parse_loader_conf_default(lc2, def, sizeof(def)) == 1);
+  assert(strcmp(def, "@saved") == 0);
+
+  assert(parse_loader_conf_default("timeout 5\nconsole-mode auto\n", def,
+                                   sizeof(def)) == 0);
+}
+
 int main(void) {
   test_conf_value();
   test_csv_and_tokens();
@@ -372,6 +407,7 @@ int main(void) {
   test_smart_false_positive_guard();
   test_config_and_reboot_args();
   test_capture_timeout();
+  test_bls_and_loader_conf();
   printf("All upgrade unit tests passed!\n");
   return 0;
 }

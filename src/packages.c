@@ -1127,9 +1127,261 @@ int check_boot_integrity(int check_only) {
   return problems;
 }
 
-// Checks systemd-boot on the ESP via `bootctl` and keeps it synced during full
-// upgrades with `bootctl update --graceful` (no-op if already up to date).
-// Returns 0 on ok/not-applicable, -2 if interrupted.
+// Extracts kernel version `<kver>` from a BLS Type #1 entry's `linux` path
+// (e.g. "/<machine-id>/7.3.6-arch1-2/linux") or `version` field (stripping
+// "-fallback"). Returns 1 on valid kver, 0 otherwise.
+int extract_bls_entry_kver(const char *machine_id, const char *linux_path,
+                           const char *version, char *kver_out,
+                           size_t kver_sz) {
+  if (!kver_out || kver_sz == 0)
+    return 0;
+  kver_out[0] = '\0';
+
+  if (machine_id && machine_id[0] != '\0' && linux_path &&
+      linux_path[0] == '/') {
+    size_t mlen = strlen(machine_id);
+    if (strncmp(linux_path + 1, machine_id, mlen) == 0 &&
+        linux_path[1 + mlen] == '/') {
+      const char *seg = linux_path + 2 + mlen;
+      const char *slash = strchr(seg, '/');
+      size_t slen = slash ? (size_t)(slash - seg) : strlen(seg);
+      if (slen > 0 && slen < kver_sz && !(slen == 1 && seg[0] == '.') &&
+          !(slen == 2 && seg[0] == '.' && seg[1] == '.')) {
+        memcpy(kver_out, seg, slen);
+        kver_out[slen] = '\0';
+        return 1;
+      }
+    }
+  }
+
+  if (version && version[0] != '\0' && strchr(version, '/') == NULL &&
+      strcmp(version, ".") != 0 && strcmp(version, "..") != 0) {
+    size_t vlen = strlen(version);
+    if (vlen > 9 && strcmp(version + vlen - 9, "-fallback") == 0)
+      vlen -= 9;
+    if (vlen > 0 && vlen < kver_sz) {
+      memcpy(kver_out, version, vlen);
+      kver_out[vlen] = '\0';
+      return 1;
+    }
+  }
+  return 0;
+}
+
+// Parses the active `default <pattern>` value from systemd-boot's loader.conf
+// (last `default` line wins). Returns 1 if found, 0 otherwise.
+int parse_loader_conf_default(const char *buf, char *out, size_t out_sz) {
+  if (!out || out_sz == 0)
+    return 0;
+  out[0] = '\0';
+  if (!buf)
+    return 0;
+
+  int found = 0;
+  for (const char *p = buf; *p != '\0';) {
+    const char *nl = strchr(p, '\n');
+    size_t len = nl ? (size_t)(nl - p) : strlen(p);
+    const char *s = p;
+    const char *end = p + len;
+    while (s < end && (*s == ' ' || *s == '\t'))
+      s++;
+    while (end > s && (end[-1] == ' ' || end[-1] == '\t' || end[-1] == '\r'))
+      end--;
+    if ((size_t)(end - s) > 7 && strncmp(s, "default", 7) == 0 &&
+        (s[7] == ' ' || s[7] == '\t')) {
+      const char *v = s + 7;
+      while (v < end && (*v == ' ' || *v == '\t'))
+        v++;
+      // Strip optional surrounding quotes
+      if (end - v >= 2 && (*v == '"' || *v == '\'') && end[-1] == *v) {
+        v++;
+        end--;
+      }
+      size_t vlen = (size_t)(end - v);
+      if (vlen > 0 && vlen < out_sz) {
+        memcpy(out, v, vlen);
+        out[vlen] = '\0';
+        found = 1;
+      }
+    }
+    if (!nl)
+      break;
+    p = nl + 1;
+  }
+  return found;
+}
+
+static int kernel_modules_installed(const char *kver) {
+  if (!kver || kver[0] == '\0' || strchr(kver, '/') != NULL)
+    return 0;
+  char p[PATH_MAX];
+  if (snprintf(p, sizeof(p), "/usr/lib/modules/%s/pkgbase", kver) <
+          (int)sizeof(p) &&
+      access(p, F_OK) == 0)
+    return 1;
+  if (snprintf(p, sizeof(p), "/usr/lib/modules/%s/vmlinuz", kver) <
+          (int)sizeof(p) &&
+      access(p, F_OK) == 0)
+    return 1;
+  return 0;
+}
+
+static int has_any_installed_kernel(void) {
+  DIR *d = opendir("/usr/lib/modules");
+  if (!d)
+    return 0;
+  int found = 0;
+  struct dirent *ent;
+  while ((ent = readdir(d)) != NULL) {
+    if (ent->d_name[0] == '.')
+      continue;
+    if (kernel_modules_installed(ent->d_name)) {
+      found = 1;
+      break;
+    }
+  }
+  closedir(d);
+  return found;
+}
+
+static int remove_dir_shallow(const char *dir) {
+  DIR *d = opendir(dir);
+  if (!d)
+    return -1;
+  struct dirent *ent;
+  while ((ent = readdir(d)) != NULL) {
+    if (strcmp(ent->d_name, ".") == 0 || strcmp(ent->d_name, "..") == 0)
+      continue;
+    char p[PATH_MAX];
+    if (snprintf(p, sizeof(p), "%s/%s", dir, ent->d_name) < (int)sizeof(p))
+      (void)unlink(p);
+  }
+  closedir(d);
+  return rmdir(dir);
+}
+
+static int pattern_matches_entry_name(const char *pattern, const char *name) {
+  if (fnmatch(pattern, name, 0) == 0)
+    return 1;
+  // systemd-boot also allows omitting the trailing ".conf" in loader.conf
+  size_t nlen = strlen(name);
+  if (nlen > 5 && strcmp(name + nlen - 5, ".conf") == 0) {
+    char stem[256];
+    if (nlen - 5 < sizeof(stem)) {
+      memcpy(stem, name, nlen - 5);
+      stem[nlen - 5] = '\0';
+      if (fnmatch(pattern, stem, 0) == 0)
+        return 1;
+    }
+  }
+  return 0;
+}
+
+static int loader_default_matches_esp(const char *esp, const char *pattern) {
+  if (!pattern || pattern[0] == '\0')
+    return 1;
+  if (pattern[0] == '@' || strncmp(pattern, "auto-", 5) == 0)
+    return 1; // Special systemd-boot tokens (@saved, @current, auto-*)
+
+  static const char *const subdirs[2] = {"loader/entries", "EFI/Linux"};
+  for (int i = 0; i < 2; i++) {
+    char dir[PATH_MAX];
+    if (snprintf(dir, sizeof(dir), "%s/%s", esp, subdirs[i]) >=
+        (int)sizeof(dir))
+      continue;
+    DIR *d = opendir(dir);
+    if (!d)
+      continue;
+    struct dirent *ent;
+    while ((ent = readdir(d)) != NULL) {
+      if (ent->d_name[0] == '.')
+        continue;
+      if (pattern_matches_entry_name(pattern, ent->d_name)) {
+        closedir(d);
+        return 1;
+      }
+    }
+    closedir(d);
+  }
+  return 0;
+}
+
+static int strip_dead_loader_default(const char *esp, const char *dead_val) {
+  char lpath[PATH_MAX], bpath[PATH_MAX], tpath[PATH_MAX];
+  if (snprintf(lpath, sizeof(lpath), "%s/loader/loader.conf", esp) >=
+          (int)sizeof(lpath) ||
+      snprintf(bpath, sizeof(bpath), "%s/loader/loader.conf.bak", esp) >=
+          (int)sizeof(bpath) ||
+      snprintf(tpath, sizeof(tpath), "%s/loader/loader.conf.upgrade-tmp", esp) >=
+          (int)sizeof(tpath))
+    return -1;
+
+  FILE *in = fopen(lpath, "r");
+  if (!in)
+    return -1;
+
+  // Save backup first
+  FILE *bak = fopen(bpath, "w");
+  FILE *tmp = fopen(tpath, "w");
+  if (!tmp) {
+    fclose(in);
+    if (bak)
+      fclose(bak);
+    return -1;
+  }
+
+  char line[1024];
+  int ok = 1;
+  while (fgets(line, sizeof(line), in)) {
+    if (bak)
+      fputs(line, bak);
+    char val[256] = "";
+    if (parse_loader_conf_default(line, val, sizeof(val)) &&
+        strcmp(val, dead_val) == 0)
+      continue; // Omit stale default directive
+    if (fputs(line, tmp) == EOF) {
+      ok = 0;
+      break;
+    }
+  }
+  fclose(in);
+  if (bak)
+    fclose(bak);
+  if (fclose(tmp) != 0)
+    ok = 0;
+
+  if (ok && rename(tpath, lpath) == 0)
+    return 0;
+  unlink(tpath);
+  return -1;
+}
+
+static int read_bootctl_json(char *buf, size_t cap) {
+  int rc = -1;
+  ssize_t n;
+  if (geteuid() == 0) {
+    n = capture_cmd_output_timeout(
+        (char *const[]){"bootctl", "list", "--json=short", "--no-pager", NULL},
+        buf, cap, &rc, 10);
+  } else {
+    n = capture_cmd_output_timeout(
+        (char *const[]){"sudo", "-n", "bootctl", "list", "--json=short",
+                        "--no-pager", NULL},
+        buf, cap, &rc, 10);
+  }
+  return (n > 0 && rc == 0 && buf[0] == '[') ? 0 : -1;
+}
+
+// Audits systemd-boot on the ESP via `bootctl`:
+//   1. Keeps systemd-boot EFI binary synced (`bootctl update --graceful`)
+//   2. Detects orphaned BLS Type #1 entries for removed kernels (e.g. when a
+//      buggy remove hook left an old kernel on /efi) and prunes them via
+//      `kernel-install remove` during full upgrades
+//   3. Detects stale `default <id>` lines in loader.conf matching no entry on
+//      the ESP and removes them cleanly (with a .bak backup)
+//   4. Verifies that the final `(default)` boot entry points to an installed
+//      kernel with intact images on disk — returning >0 problems (blocking
+//      auto-reboot) if the bootloader would boot a removed/broken kernel!
 int check_bootloader_health(int check_only) {
   if (access("/run/systemd/system", F_OK) != 0 || !have_cmd("bootctl"))
     return 0;
@@ -1147,33 +1399,291 @@ int check_bootloader_health(int check_only) {
   if (rc != 0 || strncmp(buf, "yes", 3) != 0)
     return 0;
 
-  if (check_only) {
-    printf(CLR_GREEN "[✓] Bootloader: systemd-boot installed on ESP.\n"
-                     CLR_RESET);
-    return 0;
-  }
-
-  int urc = -1;
-  char uout[4096];
-  if (geteuid() == 0) {
-    capture_cmd_output_timeout(
-        (char *const[]){"bootctl", "update", "--graceful", NULL}, uout,
-        sizeof(uout), &urc, 15);
-  } else {
-    capture_cmd_output_timeout(
-        (char *const[]){"sudo", "-n", "bootctl", "update", "--graceful", NULL},
-        uout, sizeof(uout), &urc, 15);
-  }
-  if (urc == 0) {
-    if (strstr(uout, "Copied ")) {
-      printf(CLR_GREEN "[✓] Bootloader: updated systemd-boot on ESP.\n"
-                       CLR_RESET);
+  if (!check_only) {
+    int urc = -1;
+    char uout[4096];
+    if (geteuid() == 0) {
+      capture_cmd_output_timeout(
+          (char *const[]){"bootctl", "update", "--graceful", NULL}, uout,
+          sizeof(uout), &urc, 15);
     } else {
-      printf(CLR_GREEN "[✓] Bootloader: systemd-boot on ESP is up to date.\n"
+      capture_cmd_output_timeout(
+          (char *const[]){"sudo", "-n", "bootctl", "update", "--graceful",
+                          NULL},
+          uout, sizeof(uout), &urc, 15);
+    }
+    if (urc == 0 && strstr(uout, "Copied ")) {
+      printf(CLR_GREEN "[✓] Bootloader: updated systemd-boot on ESP.\n"
                        CLR_RESET);
     }
   }
-  return 0;
+
+  // Locate ESP mount point via `bootctl -p`
+  char esp[PATH_MAX] = "";
+  int prc = -1;
+  if (geteuid() == 0) {
+    capture_cmd_output_timeout((char *const[]){"bootctl", "-p", NULL}, esp,
+                               sizeof(esp), &prc, 5);
+  } else {
+    capture_cmd_output_timeout(
+        (char *const[]){"sudo", "-n", "bootctl", "-p", NULL}, esp, sizeof(esp),
+        &prc, 5);
+  }
+  esp[strcspn(esp, "\r\n")] = '\0';
+
+  char machine_id[64] = "";
+  read_small_file("/etc/machine-id", machine_id, sizeof(machine_id));
+
+  const size_t jcap = 65536;
+  char *jbuf = malloc(jcap);
+  if (!jbuf)
+    return 0;
+
+  if (read_bootctl_json(jbuf, jcap) != 0) {
+    if (check_only) {
+      printf(CLR_GREEN "[✓] Bootloader: systemd-boot installed on ESP.\n"
+                       CLR_RESET);
+    }
+    free(jbuf);
+    return 0;
+  }
+
+  int problems = 0;
+  int have_valid_kernel = has_any_installed_kernel();
+
+  // Pass 1: Find orphaned BLS Type #1 entries belonging to this machine-id
+  // whose kernel modules were removed from /usr/lib/modules/.
+  struct str_vec ghost_kvers = {NULL, 0, 0};
+  struct str_vec ghost_confs = {NULL, 0, 0};
+  const char *obj_start = NULL;
+  int depth = 0, in_str = 0;
+  for (const char *p = jbuf; *p != '\0'; p++) {
+    if (in_str) {
+      if (*p == '\\' && p[1] != '\0')
+        p++;
+      else if (*p == '"')
+        in_str = 0;
+      continue;
+    }
+    if (*p == '"') {
+      in_str = 1;
+      continue;
+    }
+    if (*p == '{') {
+      if (depth == 0)
+        obj_start = p;
+      depth++;
+    } else if (*p == '}') {
+      depth--;
+      if (depth == 0 && obj_start) {
+        char etype[32] = "", emid[64] = "", elinux[256] = "", ever[128] = "";
+        char epath[PATH_MAX] = "";
+        extract_json_str(obj_start, p, "type", etype, sizeof(etype));
+        extract_json_str(obj_start, p, "machineId", emid, sizeof(emid));
+        extract_json_str(obj_start, p, "linux", elinux, sizeof(elinux));
+        extract_json_str(obj_start, p, "version", ever, sizeof(ever));
+        extract_json_str(obj_start, p, "path", epath, sizeof(epath));
+
+        // Ignore absent/efivar-only entries and entries for other OS installs
+        if (strcmp(etype, "type1") == 0 && machine_id[0] != '\0' &&
+            strcmp(emid, machine_id) == 0 && esp[0] != '\0' &&
+            strncmp(epath, esp, strlen(esp)) == 0) {
+          char kver[128] = "";
+          if (extract_bls_entry_kver(machine_id, elinux, ever, kver,
+                                     sizeof(kver)) &&
+              !kernel_modules_installed(kver)) {
+            str_vec_add_unique(&ghost_kvers, kver);
+            str_vec_add_unique(&ghost_confs, epath);
+          }
+        }
+        obj_start = NULL;
+      }
+    }
+  }
+
+  int mutated = 0;
+  if (ghost_kvers.count > 0) {
+    if (check_only || !have_valid_kernel) {
+      for (size_t i = 0; i < ghost_kvers.count; i++) {
+        printf(CLR_YELLOW "[!] Bootloader: orphaned systemd-boot entry for "
+                          "removed kernel '%s' (fix: `sudo kernel-install "
+                          "remove %s`).\n" CLR_RESET,
+               ghost_kvers.items[i], ghost_kvers.items[i]);
+      }
+      if (!have_valid_kernel)
+        problems++;
+    } else {
+      for (size_t i = 0; i < ghost_kvers.count; i++) {
+        const char *gk = ghost_kvers.items[i];
+        printf(CLR_YELLOW "[!] Bootloader: orphaned systemd-boot entry for "
+                          "removed kernel '%s' — cleaning up...\n" CLR_RESET,
+               gk);
+        if (have_cmd("kernel-install")) {
+          int krc =
+              (geteuid() == 0)
+                  ? run_cmd((char *const[]){"kernel-install", "remove",
+                                            (char *)gk, NULL})
+                  : run_cmd((char *const[]){"sudo", "kernel-install", "remove",
+                                            (char *)gk, NULL});
+          if (krc == -2) {
+            str_vec_free(&ghost_kvers);
+            str_vec_free(&ghost_confs);
+            free(jbuf);
+            return -2;
+          }
+          mutated = 1;
+        }
+        // Clean up any leftover ESP dir `<esp>/<machine-id>/<kver>`
+        if (esp[0] != '\0' && machine_id[0] != '\0' && geteuid() == 0) {
+          char kdir[PATH_MAX];
+          if (snprintf(kdir, sizeof(kdir), "%s/%s/%s", esp, machine_id, gk) <
+                  (int)sizeof(kdir) &&
+              access(kdir, F_OK) == 0) {
+            if (remove_dir_shallow(kdir) == 0)
+              mutated = 1;
+          }
+        }
+      }
+      // Clean up any surviving .conf files for the removed kernels
+      if (geteuid() == 0) {
+        for (size_t i = 0; i < ghost_confs.count; i++) {
+          if (access(ghost_confs.items[i], F_OK) == 0 &&
+              unlink(ghost_confs.items[i]) == 0)
+            mutated = 1;
+        }
+      }
+      printf(CLR_GREEN "[✓] Bootloader: pruned %zu orphaned kernel boot "
+                       "entry/entries from ESP.\n" CLR_RESET,
+             ghost_kvers.count);
+    }
+  }
+  str_vec_free(&ghost_kvers);
+  str_vec_free(&ghost_confs);
+
+  // Pass 2: Audit `<esp>/loader/loader.conf` for a stale `default` directive
+  if (esp[0] != '\0') {
+    char lpath[PATH_MAX];
+    if (snprintf(lpath, sizeof(lpath), "%s/loader/loader.conf", esp) <
+        (int)sizeof(lpath)) {
+      FILE *lf = fopen(lpath, "r");
+      if (lf) {
+        char lbuf[4096];
+        size_t nr = fread(lbuf, 1, sizeof(lbuf) - 1, lf);
+        lbuf[nr] = '\0';
+        fclose(lf);
+
+        char def_val[256] = "";
+        if (parse_loader_conf_default(lbuf, def_val, sizeof(def_val)) &&
+            !loader_default_matches_esp(esp, def_val)) {
+          if (check_only || geteuid() != 0) {
+            printf(CLR_YELLOW "[!] Bootloader: %s sets 'default %s', which "
+                              "matches no boot entry on ESP!\n" CLR_RESET,
+                   lpath, def_val);
+          } else if (strip_dead_loader_default(esp, def_val) == 0) {
+            printf(CLR_GREEN "[✓] Bootloader: removed stale 'default %s' from "
+                             "%s (backup saved to loader.conf.bak).\n"
+                             CLR_RESET,
+                   def_val, lpath);
+            mutated = 1;
+          } else {
+            printf(CLR_RED "[!] Bootloader: could not clean stale 'default %s' "
+                           "in %s!\n" CLR_RESET,
+                   def_val, lpath);
+            problems++;
+          }
+        }
+      }
+    }
+  }
+
+  // Pass 3: Re-read `bootctl list --json=short` if we repaired anything, then
+  // verify the actual `(default)` boot entry points to an installed kernel.
+  if (mutated)
+    (void)read_bootctl_json(jbuf, jcap);
+
+  int found_default = 0;
+  int default_bad = 0;
+  char def_title[160] = "", def_id[160] = "", def_kver[128] = "";
+  obj_start = NULL;
+  depth = 0;
+  in_str = 0;
+  for (const char *p = jbuf; *p != '\0'; p++) {
+    if (in_str) {
+      if (*p == '\\' && p[1] != '\0')
+        p++;
+      else if (*p == '"')
+        in_str = 0;
+      continue;
+    }
+    if (*p == '"') {
+      in_str = 1;
+      continue;
+    }
+    if (*p == '{') {
+      if (depth == 0)
+        obj_start = p;
+      depth++;
+    } else if (*p == '}') {
+      depth--;
+      if (depth == 0 && obj_start) {
+        const char *df = find_json_field(obj_start, p, "isDefault");
+        if (df && df + 4 <= p && strncmp(df, "true", 4) == 0) {
+          found_default = 1;
+          char etype[32] = "", emid[64] = "", elinux[256] = "", ever[128] = "";
+          char eroot[256] = "";
+          extract_json_str(obj_start, p, "type", etype, sizeof(etype));
+          extract_json_str(obj_start, p, "showTitle", def_title,
+                           sizeof(def_title));
+          extract_json_str(obj_start, p, "id", def_id, sizeof(def_id));
+          extract_json_str(obj_start, p, "machineId", emid, sizeof(emid));
+          extract_json_str(obj_start, p, "linux", elinux, sizeof(elinux));
+          extract_json_str(obj_start, p, "version", ever, sizeof(ever));
+          extract_json_str(obj_start, p, "root", eroot, sizeof(eroot));
+
+          if (strcmp(etype, "type1") == 0 && machine_id[0] != '\0' &&
+              strcmp(emid, machine_id) == 0) {
+            if (extract_bls_entry_kver(machine_id, elinux, ever, def_kver,
+                                       sizeof(def_kver)) &&
+                !kernel_modules_installed(def_kver)) {
+              default_bad = 1;
+            }
+            if (eroot[0] == '/' && elinux[0] == '/') {
+              char img[PATH_MAX];
+              if (snprintf(img, sizeof(img), "%s%s", eroot, elinux) <
+                      (int)sizeof(img) &&
+                  !file_nonempty(img)) {
+                default_bad = 1;
+              }
+            }
+          }
+          break;
+        }
+        obj_start = NULL;
+      }
+    }
+  }
+
+  free(jbuf);
+
+  if (found_default && default_bad) {
+    printf(CLR_RED
+           "[!] Bootloader: default entry '%s' (%s) points to REMOVED/MISSING "
+           "kernel '%s'!\n"
+           "    Fix before rebooting (`sudo kernel-install remove %s` and "
+           "check `sudo bootctl list`).\n" CLR_RESET,
+           def_title[0] ? def_title : def_id, def_id,
+           def_kver[0] ? def_kver : "unknown",
+           def_kver[0] ? def_kver : "<old-kver>");
+    problems++;
+  } else if (found_default) {
+    printf(CLR_GREEN "[✓] Bootloader: systemd-boot default verified -> %s.\n"
+                     CLR_RESET,
+           def_title[0] ? def_title : def_id);
+  } else {
+    printf(CLR_GREEN "[✓] Bootloader: systemd-boot installed on ESP.\n"
+                     CLR_RESET);
+  }
+  return problems;
 }
 
 static void walk_etc_pacfiles(const char *dir, int depth, struct str_vec *out) {

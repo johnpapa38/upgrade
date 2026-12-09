@@ -1,6 +1,6 @@
 pkgbase = arch-up
 	pkgdesc = Zero-prompt Arch updater (repos, AUR, Flatpak, Snap, cleanup & health) via 'up'
-	pkgver = 3.3.0
+	pkgver = 3.3.1
 	pkgrel = 1
 	url = https://github.com/johnpapa38/upgrade
 	arch = x86_64
@@ -27,7 +27,7 @@ pkgbase = arch-up
 	provides = upgrade
 	conflicts = upgrade
 	conflicts = up
-	source = arch-up-3.3.0.tar.gz::https://github.com/johnpapa38/upgrade/archive/refs/tags/v3.3.0.tar.gz
-	sha256sums = 1d34300020d35d7b9f43ef835ec62b8fc9a070a69b729ca07b8baa31ab3fef0f
+	source = arch-up-3.3.1.tar.gz::https://github.com/johnpapa38/upgrade/archive/refs/tags/v3.3.1.tar.gz
+	sha256sums = 4fd80a7d99a768cef855ff66ca3737791d245489bfa88a470ab34e372baad5d0
 
 pkgname = arch-up

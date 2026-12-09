@@ -36,12 +36,10 @@ debug: clean $(BIN)
 test: CFLAGS := -O1 -g -fsanitize=address,undefined -Wall -Wextra -Isrc
 test: LDFLAGS += -fsanitize=address,undefined
 test: tests/test_upgrade.c $(SRC) $(HDR)
-	$(CC) $(CPPFLAGS) $(CFLAGS) $(LDFLAGS) -o $(TEST_BIN) tests/test_upgrade.c $(filter-out src/main.c,$(SRC)) $(LDLIBS)
-	./$(TEST_BIN)
-	rm -f $(TEST_BIN)
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(LDFLAGS) -o $(CLI_TEST_BIN) $(SRC) $(LDLIBS)
-	bash tests/test_cli.sh ./$(CLI_TEST_BIN)
-	rm -f $(CLI_TEST_BIN)
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(LDFLAGS) -o $(TEST_BIN) tests/test_upgrade.c $(filter-out src/main.c,$(SRC)) $(LDLIBS)
+	./$(TEST_BIN) ./$(CLI_TEST_BIN)
+	rm -f $(TEST_BIN) $(CLI_TEST_BIN)
 
 install: $(BIN)
 	install -Dm755 $(BIN) $(DESTDIR)$(PREFIX)/bin/$(BIN)
@@ -67,4 +65,16 @@ uninstall:
 clean:
 	rm -f $(BIN) $(OBJ) $(TEST_BIN) $(CLI_TEST_BIN)
 
-.PHONY: all debug test install uninstall clean
+publish-aur:
+	@VER=$$(sed -n 's/^#define UPGRADE_VERSION "\([^"]*\)"/\1/p' src/upgrade.h); \
+	TMPD=$$(mktemp -d); trap 'rm -rf "$$TMPD"' EXIT; \
+	curl -fsSL "https://github.com/johnpapa38/paczen/archive/refs/tags/v$${VER}.tar.gz" -o "$$TMPD/paczen-$${VER}.tar.gz"; \
+	SUM=$$(sha256sum "$$TMPD/paczen-$${VER}.tar.gz" | awk '{print $$1}'); \
+	sed -i "s/^pkgver=.*/pkgver=$${VER}/; s/^sha256sums=.*/sha256sums=('$${SUM}')/" packaging/paczen/PKGBUILD; \
+	(cd packaging/paczen && makepkg --printsrcinfo > .SRCINFO && cp PKGBUILD .SRCINFO "$$TMPD/"); \
+	(cd "$$TMPD" && makepkg -f --noconfirm); \
+	GIT_SSH_COMMAND="ssh -i $${AUR_SSH_KEY:-$$HOME/.ssh/aur} -o IdentitiesOnly=yes" git clone ssh://aur@aur.archlinux.org/paczen.git "$$TMPD/aur"; \
+	cp packaging/paczen/PKGBUILD packaging/paczen/.SRCINFO "$$TMPD/aur/"; \
+	(cd "$$TMPD/aur" && git add PKGBUILD .SRCINFO && (git diff --cached --quiet || (git commit -m "Release paczen $${VER}" && git push origin master)))
+
+.PHONY: all debug test install uninstall clean publish-aur

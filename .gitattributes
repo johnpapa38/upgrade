@@ -1,0 +1,4 @@
+completions/* linguist-vendored
+packaging/** linguist-vendored
+man/* linguist-vendored
+Makefile linguist-vendored

@@ -388,7 +388,138 @@ static void test_bls_and_loader_conf(void) {
                                    sizeof(def)) == 0);
 }
 
-int main(void) {
+// Captures combined stdout + stderr of `argv` (with stdin attached to
+// /dev/null and optional `env_key=env_val` override) into `out`.
+static int run_cli_combined(char *const argv[], const char *env_key,
+                            const char *env_val, char *out, size_t out_sz) {
+  out[0] = '\0';
+  int pfd[2];
+  assert(pipe(pfd) == 0);
+
+  fflush(NULL);
+  pid_t pid = fork();
+  assert(pid >= 0);
+  if (pid == 0) {
+    close(pfd[0]);
+    dup2(pfd[1], STDOUT_FILENO);
+    dup2(pfd[1], STDERR_FILENO);
+    if (pfd[1] > STDERR_FILENO)
+      close(pfd[1]);
+    int devnull = open("/dev/null", O_RDONLY);
+    if (devnull >= 0) {
+      dup2(devnull, STDIN_FILENO);
+      if (devnull > STDERR_FILENO)
+        close(devnull);
+    }
+    if (env_key) {
+      if (env_val)
+        setenv(env_key, env_val, 1);
+      else
+        unsetenv(env_key);
+    }
+    execvp(argv[0], argv);
+    _exit(127);
+  }
+
+  close(pfd[1]);
+  size_t total = 0;
+  char drain[256];
+  for (;;) {
+    ssize_t n = (total + 1 < out_sz)
+                    ? read(pfd[0], out + total, out_sz - 1 - total)
+                    : read(pfd[0], drain, sizeof(drain));
+    if (n > 0) {
+      if (total + 1 < out_sz)
+        total += (size_t)n;
+    } else if (n == 0 || errno != EINTR) {
+      break;
+    }
+  }
+  out[total] = '\0';
+  close(pfd[0]);
+
+  int status = 0;
+  while (waitpid(pid, &status, 0) < 0 && errno == EINTR)
+    ;
+  return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+}
+
+static void test_cli_integration(const char *cli_bin) {
+  if (!cli_bin || access(cli_bin, X_OK) != 0)
+    return;
+
+  char out1[4096], out2[4096];
+  char expected_ver[64];
+  snprintf(expected_ver, sizeof(expected_ver), "paczen %s\n", UPGRADE_VERSION);
+
+  // 1. -v / --version & --help
+  assert(run_cli_combined((char *[]){(char *)cli_bin, "-v", NULL}, NULL, NULL,
+                          out1, sizeof(out1)) == 0);
+  assert(strcmp(out1, expected_ver) == 0);
+  assert(run_cli_combined((char *[]){(char *)cli_bin, "--version", NULL}, NULL,
+                          NULL, out2, sizeof(out2)) == 0);
+  assert(strcmp(out2, expected_ver) == 0);
+
+  assert(run_cli_combined((char *[]){(char *)cli_bin, "--help", NULL}, NULL,
+                          NULL, out1, sizeof(out1)) == 0);
+  assert(strstr(out1, "--reboot") != NULL);
+  assert(strstr(out1, "--cancel-reboot") != NULL);
+  assert(strstr(out1, "paczen.conf") != NULL);
+
+  // 2. Invalid flags exit non-zero with zero ANSI escapes when piped
+  static const char *const bad_single[] = {
+      "--bogus-flag",     "--reboot=invalid", "--reboot-delay=999",
+      "--reboot-delay=-1", "--color=rainbow"};
+  for (size_t i = 0; i < sizeof(bad_single) / sizeof(bad_single[0]); i++) {
+    int rc = run_cli_combined(
+        (char *[]){(char *)cli_bin, (char *)bad_single[i], NULL}, "NO_COLOR",
+        NULL, out1, sizeof(out1));
+    assert(rc != 0);
+    assert(strchr(out1, '\033') == NULL);
+  }
+  assert(run_cli_combined(
+             (char *[]){(char *)cli_bin, "-c", "--clean-cache", NULL},
+             "NO_COLOR", NULL, out1, sizeof(out1)) != 0);
+  assert(strchr(out1, '\033') == NULL);
+
+  // 3. NO_COLOR & --color=never strip ANSI; --color=always preserves ANSI
+  assert(run_cli_combined(
+             (char *[]){(char *)cli_bin, "--color=auto", "--bogus", NULL},
+             "NO_COLOR", "1", out1, sizeof(out1)) != 0);
+  assert(strchr(out1, '\033') == NULL);
+
+  assert(run_cli_combined(
+             (char *[]){(char *)cli_bin, "--color=never", "--bogus", NULL},
+             "NO_COLOR", NULL, out1, sizeof(out1)) != 0);
+  assert(strchr(out1, '\033') == NULL);
+
+  assert(run_cli_combined(
+             (char *[]){(char *)cli_bin, "--color=always", "--bogus", NULL},
+             "NO_COLOR", NULL, out1, sizeof(out1)) != 0);
+  assert(strchr(out1, '\033') != NULL);
+
+  // 4. XDG_CONFIG_HOME config loading
+  char tmp_tpl[] = "/tmp/paczen-test-XXXXXX";
+  char *tmpdir = mkdtemp(tmp_tpl);
+  assert(tmpdir != NULL);
+  char conf_path[PATH_MAX];
+  snprintf(conf_path, sizeof(conf_path), "%s/paczen.conf", tmpdir);
+  FILE *cf = fopen(conf_path, "w");
+  assert(cf != NULL);
+  fputs("reboot = soft\nreboot_delay = 5\nkeep_cache = 3\n"
+        "journal_cap_mib = 300\ncolor = never\n",
+        cf);
+  fclose(cf);
+
+  assert(run_cli_combined((char *[]){(char *)cli_bin, "--version", NULL},
+                          "XDG_CONFIG_HOME", tmpdir, out1, sizeof(out1)) == 0);
+  assert(strcmp(out1, expected_ver) == 0);
+  unlink(conf_path);
+  rmdir(tmpdir);
+  printf("All paczen CLI integration tests passed!\n");
+}
+
+int main(int argc, char *argv[]) {
   test_conf_value();
   test_csv_and_tokens();
   test_json_and_line_helpers();
@@ -408,6 +539,8 @@ int main(void) {
   test_config_and_reboot_args();
   test_capture_timeout();
   test_bls_and_loader_conf();
-  printf("All upgrade unit tests passed!\n");
+  printf("All paczen unit tests passed!\n");
+  if (argc > 1)
+    test_cli_integration(argv[1]);
   return 0;
 }

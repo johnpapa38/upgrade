@@ -21,7 +21,7 @@ Zero-stress Arch Linux maintenance in one command (`paczen` or `up`): updates of
   - Pre-flight internet check (probing your active mirror first, plus `archlinux.org`), low-battery protection before touching packages, active-process stale `/var/lib/pacman/db.lck` detection (re-verified right before removal), and `systemd-inhibit` sleep/shutdown locking during the transaction
   - Refreshes `/etc/pacman.d/mirrorlist` via `reflector` (honoring `/etc/xdg/reflector/reflector.conf` when present and saving a `.bak` backup) when mirrors are missing, `.pacnew`, or older than 30 days
   - Runs unattended once `sudo` is entered (`--noconfirm --ask=4` for pacman/yay/paru, `-y` for Flatpak), refreshes outdated `*-keyring` packages when actually needed, and falls back to official repo updates cleanly if an AUR build fails
-  - Updates Flatpak (system and user installations), Snap, and optional LVFS firmware (`--firmware`, on AC power only)
+  - Updates Flatpak (system and user installations), Snap, optional LVFS firmware (`--firmware`, on AC power only), and **updates `paczen` itself automatically** (via AUR when pacman-managed, or directly from GitHub Releases for source installs / `--self-update`)
 - **Cleans up, repairs & restarts natively**
   - Rebuilds outdated foreign/AUR packages automatically when `checkrebuild` (`rebuild-detector`) flags broken shared-library links (and remembers unfixable broken PKGBUILDs/prebuilts until fixed)
   - Runs `dkms autoinstall` automatically during upgrades if any DKMS module is unbuilt, keeps `systemd-boot` synced (`bootctl update --graceful`), prunes orphaned BLS kernel boot entries left behind by broken hooks, and repairs stale `loader.conf` `default` targets
@@ -98,6 +98,7 @@ up -r                     # auto-reboot with 15s cancellable countdown if kernel
 up --reboot=soft          # auto soft-reboot (~3s) on userspace core updates, full reboot on kernel
 up --reboot=+10           # schedule reboot in 10 minutes if needed
 up --cancel-reboot        # cancel a scheduled reboot (`shutdown -c`)
+up --self-update          # update paczen itself from latest GitHub release
 up --no-reboot            # report reboot status only, never prompt or reboot
 up --firmware             # also refresh & apply LVFS firmware updates (on AC power)
 up --refresh-mirrors      # force reflector mirrorlist refresh
@@ -115,6 +116,7 @@ keep_cache = 2          # pacman & AUR cached package versions to retain
 journal_cap_mib = 500   # systemd journal size limit in MiB
 restart_services = yes  # auto-restart safe background services holding stale libs
 firmware = no           # apply LVFS firmware updates automatically on AC power
+self_update = yes       # auto-update source installs from GitHub Releases
 notify = yes            # desktop notification on completion via notify-send
 color = auto            # auto | always | never
 ```

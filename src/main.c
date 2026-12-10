@@ -11,6 +11,8 @@ static void usage(const char *prog) {
       "  --no-reboot            Never prompt or reboot after upgrade\n"
       "  --reboot-delay=SECS    Countdown seconds before auto-reboot (default: 15)\n"
       "  --cancel-reboot        Cancel a previously scheduled reboot (`shutdown -c`)\n"
+      "  --self-update          Update paczen itself from the latest GitHub release\n"
+      "  --no-self-update       Skip automatic self-update check on source installs\n"
       "  --firmware             Refresh and apply LVFS firmware updates (requires AC)\n"
       "  --refresh-mirrors      Force mirrorlist refresh via reflector\n"
       "  --restart-services     Auto-restart safe stale services (default: on)\n"
@@ -178,6 +180,7 @@ int main(int argc, char *argv[]) {
   int scan_pacnew_only = 0;
   int boot_check_only = 0;
   int cancel_reboot_only = 0;
+  int self_update_only = 0;
 
   for (int i = 1; i < argc; i++) {
     const char *arg = argv[i];
@@ -208,6 +211,10 @@ int main(int argc, char *argv[]) {
       cfg.reboot_delay = (int)d;
     } else if (strcmp(arg, "--cancel-reboot") == 0) {
       cancel_reboot_only = 1;
+    } else if (strcmp(arg, "--self-update") == 0) {
+      self_update_only = 1;
+    } else if (strcmp(arg, "--no-self-update") == 0) {
+      cfg.skip_self_update = 1;
     } else if (strcmp(arg, "--firmware") == 0) {
       cfg.apply_firmware = 1;
     } else if (strcmp(arg, "--no-firmware") == 0) {
@@ -283,7 +290,8 @@ int main(int argc, char *argv[]) {
     return cancel_scheduled_reboot() == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
 
   if (check_only &&
-      (clean_cache_only || boot_check_only || stale_libs_restart)) {
+      (clean_cache_only || boot_check_only || stale_libs_restart ||
+       self_update_only)) {
     fprintf(stderr,
             CLR_RED ":: Error: --check cannot be combined with mutating "
                     "internal flags.\n" CLR_RESET);
@@ -343,6 +351,14 @@ int main(int argc, char *argv[]) {
   else
     self_len = -1;
 
+  if (self_update_only) {
+    if (check_network_online() != 0)
+      return EXIT_FAILURE;
+    int surc =
+        self_update_paczen(self_len > 0 ? self_exe : NULL, 0, 1);
+    return surc >= 0 ? EXIT_SUCCESS : EXIT_FAILURE;
+  }
+
   int stale_lock = 0;
   if (!check_only) {
     int lock_rc = check_pacman_lock(0);
@@ -379,6 +395,8 @@ int main(int argc, char *argv[]) {
   if (check_only) {
     str_vec_free(&pending_keyrings);
     printf("\n");
+    if (!cfg.skip_self_update && !is_paczen_pacman_managed())
+      (void)self_update_paczen(self_len > 0 ? self_exe : NULL, 1, 0);
     check_pacman_lock(1);
     check_pacman_keyring();
     check_mirrorlist_health(1);
@@ -578,6 +596,13 @@ int main(int argc, char *argv[]) {
       return EXIT_FAILURE;
     if (frc > 0)
       fw_applied = 1;
+  }
+
+  // When installed from source (not tracked by pacman/AUR), automatically keep
+  // paczen itself updated from GitHub Releases too.
+  if (!cfg.skip_self_update && !is_paczen_pacman_managed()) {
+    if (self_update_paczen(self_len > 0 ? self_exe : NULL, 0, 0) == -2)
+      return EXIT_FAILURE;
   }
 
   print_step(&step, total_steps, "Verifying package database & rebuilds...");

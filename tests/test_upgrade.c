@@ -388,6 +388,46 @@ static void test_bls_and_loader_conf(void) {
                                    sizeof(def)) == 0);
 }
 
+static void test_self_update_helpers(void) {
+  char ver[32];
+  assert(parse_github_release_tag(
+             "{\"tag_name\":\"v3.5.0\",\"name\":\"v3.5.0\"}", ver,
+             sizeof(ver)) == 0);
+  assert(strcmp(ver, "3.5.0") == 0);
+
+  assert(parse_github_release_tag("{\"tag_name\":\"3.5.1-rc1\"}", ver,
+                                  sizeof(ver)) == 0);
+  assert(strcmp(ver, "3.5.1-rc1") == 0);
+
+  // Reject path traversal, shell metacharacters, or non-version tags
+  assert(parse_github_release_tag("{\"tag_name\":\"v3.5..0\"}", ver,
+                                  sizeof(ver)) == -1);
+  assert(parse_github_release_tag("{\"tag_name\":\"v1.0/../../etc\"}", ver,
+                                  sizeof(ver)) == -1);
+  assert(parse_github_release_tag("{\"tag_name\":\"v1.0;rm -rf /\"}", ver,
+                                  sizeof(ver)) == -1);
+  assert(parse_github_release_tag("{\"tag_name\":\"latest\"}", ver,
+                                  sizeof(ver)) == -1);
+
+  char prefix[PATH_MAX];
+  assert(detect_self_prefix("/usr/local/bin/paczen", prefix, sizeof(prefix)) ==
+         0);
+  assert(strcmp(prefix, "/usr/local") == 0);
+  assert(detect_self_prefix("/home/john/.local/bin/paczen", prefix,
+                            sizeof(prefix)) == 0);
+  assert(strcmp(prefix, "/home/john/.local") == 0);
+  assert(detect_self_prefix("/usr/bin/paczen", prefix, sizeof(prefix)) == 0);
+  assert(strcmp(prefix, "/usr") == 0);
+  assert(detect_self_prefix(NULL, prefix, sizeof(prefix)) == 0);
+  assert(strcmp(prefix, "/usr/local") == 0);
+
+  struct upgrade_cfg cfg;
+  cfg_init_defaults(&cfg);
+  assert(cfg.skip_self_update == 0);
+  parse_config_buf("self_update = no\n", &cfg);
+  assert(cfg.skip_self_update == 1);
+}
+
 // Captures combined stdout + stderr of `argv` (with stdin attached to
 // /dev/null and optional `env_key=env_val` override) into `out`.
 static int run_cli_combined(char *const argv[], const char *env_key,
@@ -464,6 +504,7 @@ static void test_cli_integration(const char *cli_bin) {
                           NULL, out1, sizeof(out1)) == 0);
   assert(strstr(out1, "--reboot") != NULL);
   assert(strstr(out1, "--cancel-reboot") != NULL);
+  assert(strstr(out1, "--self-update") != NULL);
   assert(strstr(out1, "paczen.conf") != NULL);
 
   // 2. Invalid flags exit non-zero with zero ANSI escapes when piped
@@ -479,6 +520,10 @@ static void test_cli_integration(const char *cli_bin) {
   }
   assert(run_cli_combined(
              (char *[]){(char *)cli_bin, "-c", "--clean-cache", NULL},
+             "NO_COLOR", NULL, out1, sizeof(out1)) != 0);
+  assert(strchr(out1, '\033') == NULL);
+  assert(run_cli_combined(
+             (char *[]){(char *)cli_bin, "-c", "--self-update", NULL},
              "NO_COLOR", NULL, out1, sizeof(out1)) != 0);
   assert(strchr(out1, '\033') == NULL);
 
@@ -539,6 +584,7 @@ int main(int argc, char *argv[]) {
   test_config_and_reboot_args();
   test_capture_timeout();
   test_bls_and_loader_conf();
+  test_self_update_helpers();
   printf("All paczen unit tests passed!\n");
   if (argc > 1)
     test_cli_integration(argv[1]);

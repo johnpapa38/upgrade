@@ -798,6 +798,9 @@ void parse_config_buf(const char *buf, struct upgrade_cfg *cfg) {
       cfg->apply_firmware = b;
     } else if (strcasecmp(s, "notify") == 0 && parse_bool_val(v, &b) == 0) {
       cfg->notify = b;
+    } else if (strcasecmp(s, "self_update") == 0 &&
+               parse_bool_val(v, &b) == 0) {
+      cfg->skip_self_update = !b;
     }
   }
 }

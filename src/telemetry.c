@@ -1375,3 +1375,404 @@ void run_alpm_telemetry(int check_only, int has_aur_helper,
   free(foreign);
   alpm_release(handle);
 }
+
+// ---- self-update from GitHub Releases ---------------------------------------
+
+// Extracts and validates a clean version string (e.g. "3.5.0") from GitHub's
+// `/releases/latest` JSON (`"tag_name": "v3.5.0"`), rejecting path traversal
+// or shell metacharacters. Returns 0 on valid version, -1 otherwise.
+int parse_github_release_tag(const char *json, char *ver_out, size_t ver_sz) {
+  if (!ver_out || ver_sz == 0)
+    return -1;
+  ver_out[0] = '\0';
+  if (!json)
+    return -1;
+
+  char raw[64] = "";
+  if (extract_json_str(json, json + strlen(json), "tag_name", raw,
+                       sizeof(raw)) != 0)
+    return -1;
+
+  const char *v = raw;
+  if (*v == 'v' || *v == 'V')
+    v++;
+  size_t len = strlen(v);
+  if (len == 0 || len >= 32 || len >= ver_sz || !isdigit((unsigned char)v[0]) ||
+      strstr(v, "..") != NULL)
+    return -1;
+
+  for (size_t i = 0; i < len; i++) {
+    unsigned char c = (unsigned char)v[i];
+    if (!isalnum(c) && c != '.' && c != '-' && c != '_')
+      return -1;
+  }
+
+  memcpy(ver_out, v, len + 1);
+  return 0;
+}
+
+// Derives the installation PREFIX (e.g. "/usr/local" or "/home/user/.local")
+// from `/proc/self/exe`. Defaults to "/usr/local".
+int detect_self_prefix(const char *self_exe, char *prefix_out,
+                       size_t prefix_sz) {
+  if (!prefix_out || prefix_sz < 12)
+    return -1;
+  snprintf(prefix_out, prefix_sz, "/usr/local");
+  if (!self_exe || self_exe[0] != '/')
+    return 0;
+
+  const char *slash = strrchr(self_exe, '/');
+  if (!slash || slash == self_exe)
+    return 0;
+
+  size_t dir_len = (size_t)(slash - self_exe);
+  if (dir_len >= 4 && strncmp(self_exe + dir_len - 4, "/bin", 4) == 0) {
+    size_t plen = dir_len - 4;
+    if (plen == 0) {
+      snprintf(prefix_out, prefix_sz, "/usr");
+      return 0;
+    }
+    if (plen < prefix_sz) {
+      memcpy(prefix_out, self_exe, plen);
+      prefix_out[plen] = '\0';
+      return 0;
+    }
+  }
+  return 0;
+}
+
+// Returns 1 if `paczen` (or legacy `arch-up`) is tracked in pacman's local DB.
+int is_paczen_pacman_managed(void) {
+  alpm_errno_t err;
+  alpm_handle_t *handle = alpm_initialize("/", "/var/lib/pacman", &err);
+  if (!handle)
+    return 0;
+  alpm_db_t *localdb = alpm_get_localdb(handle);
+  int managed = (alpm_db_get_pkg(localdb, "paczen") != NULL ||
+                 alpm_db_get_pkg(localdb, "arch-up") != NULL);
+  alpm_release(handle);
+  return managed;
+}
+
+static size_t file_write_cb(void *ptr, size_t size, size_t nmemb, void *userdata) {
+  return fwrite(ptr, size, nmemb, (FILE *)userdata);
+}
+
+static int download_https_file(CURL *curl, const char *url, const char *dst) {
+  FILE *fp = fopen(dst, "wb");
+  if (!fp)
+    return -1;
+  curl_easy_reset(curl);
+  curl_easy_setopt(curl, CURLOPT_URL, url);
+  curl_easy_setopt(curl, CURLOPT_USERAGENT, "paczen-alpm/" UPGRADE_VERSION);
+  curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
+  curl_easy_setopt(curl, CURLOPT_MAXREDIRS, 5L);
+  curl_easy_setopt(curl, CURLOPT_FAILONERROR, 1L);
+  curl_easy_setopt(curl, CURLOPT_TIMEOUT, 60L);
+  curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
+  curl_easy_setopt(curl, CURLOPT_PROTOCOLS_STR, "https");
+  curl_easy_setopt(curl, CURLOPT_REDIR_PROTOCOLS_STR, "https");
+  curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, file_write_cb);
+  curl_easy_setopt(curl, CURLOPT_WRITEDATA, fp);
+  CURLcode res = curl_easy_perform(curl);
+  if (fclose(fp) != 0 || res != CURLE_OK) {
+    unlink(dst);
+    return -1;
+  }
+  return 0;
+}
+
+static int run_cmd_in_dir(const char *dir, char *const argv[]) {
+  fflush(NULL);
+  struct sigaction sa_ign, old_int, old_quit;
+  memset(&sa_ign, 0, sizeof(sa_ign));
+  sa_ign.sa_handler = SIG_IGN;
+  sigemptyset(&sa_ign.sa_mask);
+  int have_int = (sigaction(SIGINT, &sa_ign, &old_int) == 0);
+  int have_quit = (sigaction(SIGQUIT, &sa_ign, &old_quit) == 0);
+
+  pid_t pid = fork();
+  if (pid < 0) {
+    if (have_int)
+      sigaction(SIGINT, &old_int, NULL);
+    if (have_quit)
+      sigaction(SIGQUIT, &old_quit, NULL);
+    return -1;
+  }
+  if (pid == 0) {
+    if (have_int)
+      sigaction(SIGINT, &old_int, NULL);
+    if (have_quit)
+      sigaction(SIGQUIT, &old_quit, NULL);
+    if (chdir(dir) != 0)
+      _exit(126);
+    execvp(argv[0], argv);
+    perror(argv[0]);
+    _exit(127);
+  }
+  int status = 0;
+  int wait_err = 0;
+  while (waitpid(pid, &status, 0) < 0) {
+    if (errno != EINTR) {
+      wait_err = 1;
+      break;
+    }
+  }
+  if (have_int)
+    sigaction(SIGINT, &old_int, NULL);
+  if (have_quit)
+    sigaction(SIGQUIT, &old_quit, NULL);
+  if (wait_err)
+    return -1;
+  if (WIFSIGNALED(status) &&
+      (WTERMSIG(status) == SIGINT || WTERMSIG(status) == SIGTERM))
+    return -2;
+  if (WIFEXITED(status)) {
+    if (WEXITSTATUS(status) == 0)
+      return 0;
+    if (WEXITSTATUS(status) == 128 + SIGINT ||
+        WEXITSTATUS(status) == 128 + SIGTERM)
+      return -2;
+  }
+  return -1;
+}
+
+static int write_verified_pkgbuild(const char *src_pkgbuild,
+                                   const char *dst_pkgbuild, const char *ver,
+                                   const char *sha256) {
+  FILE *in = fopen(src_pkgbuild, "r");
+  if (!in)
+    return -1;
+  FILE *out = fopen(dst_pkgbuild, "w");
+  if (!out) {
+    fclose(in);
+    return -1;
+  }
+  char line[1024];
+  int ok = 1;
+  while (fgets(line, sizeof(line), in)) {
+    if (strncmp(line, "pkgver=", 7) == 0) {
+      if (fprintf(out, "pkgver=%s\n", ver) < 0)
+        ok = 0;
+    } else if (strncmp(line, "sha256sums=", 11) == 0) {
+      if (fprintf(out, "sha256sums=('%s')\n", sha256) < 0)
+        ok = 0;
+    } else if (fputs(line, out) == EOF) {
+      ok = 0;
+    }
+  }
+  fclose(in);
+  if (fclose(out) != 0)
+    ok = 0;
+  return ok ? 0 : -1;
+}
+
+// Checks GitHub Releases for a newer version of `paczen` and (unless
+// `check_only`) builds and installs it automatically — via `makepkg -si` when
+// pacman-managed, or `make install PREFIX=<prefix>` for source installs.
+// Returns 1 if an update was found/applied, 0 if already up to date, -1 on
+// error, or -2 if interrupted.
+int self_update_paczen(const char *self_exe, int check_only, int explicit_cmd) {
+  if (!check_only && geteuid() == 0) {
+    if (explicit_cmd) {
+      fprintf(stderr,
+              CLR_RED ":: Error: Run --self-update as normal user, not root.\n"
+                      CLR_RESET);
+    }
+    return -1;
+  }
+
+  curl_global_init(CURL_GLOBAL_DEFAULT);
+  CURL *curl = curl_easy_init();
+  if (!curl) {
+    curl_global_cleanup();
+    return explicit_cmd ? -1 : 0;
+  }
+
+  struct mem_buf resp = {malloc(1), 0};
+  if (!resp.data) {
+    curl_easy_cleanup(curl);
+    curl_global_cleanup();
+    return explicit_cmd ? -1 : 0;
+  }
+  resp.data[0] = '\0';
+
+  curl_easy_setopt(curl, CURLOPT_URL,
+                   "https://api.github.com/repos/johnpapa38/paczen/releases/latest");
+  curl_easy_setopt(curl, CURLOPT_USERAGENT, "paczen-alpm/" UPGRADE_VERSION);
+  curl_easy_setopt(curl, CURLOPT_ACCEPT_ENCODING, "");
+  curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
+  curl_easy_setopt(curl, CURLOPT_MAXREDIRS, 3L);
+  curl_easy_setopt(curl, CURLOPT_FAILONERROR, 1L);
+  curl_easy_setopt(curl, CURLOPT_TIMEOUT, explicit_cmd ? 10L : 4L);
+  curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 4L);
+  curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
+  curl_easy_setopt(curl, CURLOPT_PROTOCOLS_STR, "https");
+  curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, write_cb);
+  curl_easy_setopt(curl, CURLOPT_WRITEDATA, &resp);
+
+  CURLcode res = curl_easy_perform(curl);
+  char latest_ver[32] = "";
+  int tag_ok = (res == CURLE_OK &&
+                parse_github_release_tag(resp.data, latest_ver,
+                                         sizeof(latest_ver)) == 0);
+  free(resp.data);
+
+  if (!tag_ok) {
+    curl_easy_cleanup(curl);
+    curl_global_cleanup();
+    if (explicit_cmd) {
+      fprintf(stderr,
+              CLR_RED ":: Error: Could not fetch latest paczen release from "
+                      "GitHub.\n" CLR_RESET);
+      return -1;
+    }
+    return 0;
+  }
+
+  if (alpm_pkg_vercmp(latest_ver, UPGRADE_VERSION) <= 0) {
+    curl_easy_cleanup(curl);
+    curl_global_cleanup();
+    if (explicit_cmd) {
+      printf(CLR_GREEN "[✓] paczen is already up to date (v%s).\n" CLR_RESET,
+             UPGRADE_VERSION);
+    }
+    return 0;
+  }
+
+  if (check_only) {
+    curl_easy_cleanup(curl);
+    curl_global_cleanup();
+    printf(CLR_YELLOW "[!] paczen self-update available: %s -> " CLR_GREEN
+                      "%s" CLR_RESET CLR_YELLOW
+                      " (run `up` or `paczen --self-update`).\n" CLR_RESET,
+           UPGRADE_VERSION, latest_ver);
+    return 1;
+  }
+
+  const char *tar_cmd = have_cmd("bsdtar") ? "bsdtar"
+                                           : (have_cmd("tar") ? "tar" : NULL);
+  if (!tar_cmd || !have_cmd("make") || (!have_cmd("cc") && !have_cmd("gcc"))) {
+    curl_easy_cleanup(curl);
+    curl_global_cleanup();
+    printf(CLR_YELLOW "[!] paczen %s available, but build tools (make/cc/bsdtar)"
+                      " are missing.\n" CLR_RESET,
+           latest_ver);
+    return explicit_cmd ? -1 : 0;
+  }
+
+  printf(CLR_CYAN "\n:: Self-updating paczen %s -> %s from GitHub...\n"
+                  CLR_RESET,
+         UPGRADE_VERSION, latest_ver);
+
+  char tmp_tpl[] = "/tmp/paczen-selfup-XXXXXX";
+  char *tmpdir = mkdtemp(tmp_tpl);
+  if (!tmpdir) {
+    curl_easy_cleanup(curl);
+    curl_global_cleanup();
+    return -1;
+  }
+
+  char tar_url[256], tar_path[PATH_MAX], src_dir[PATH_MAX], mk_path[PATH_MAX];
+  snprintf(tar_url, sizeof(tar_url),
+           "https://github.com/johnpapa38/paczen/archive/refs/tags/v%s.tar.gz",
+           latest_ver);
+  snprintf(tar_path, sizeof(tar_path), "%s/paczen-%s.tar.gz", tmpdir,
+           latest_ver);
+  snprintf(src_dir, sizeof(src_dir), "%s/paczen-%s", tmpdir, latest_ver);
+  snprintf(mk_path, sizeof(mk_path), "%s/Makefile", src_dir);
+
+  int dl_ok = (download_https_file(curl, tar_url, tar_path) == 0);
+  curl_easy_cleanup(curl);
+  curl_global_cleanup();
+
+  int rc = -1;
+  if (!dl_ok) {
+    fprintf(stderr, CLR_RED ":: Error: Failed to download %s\n" CLR_RESET,
+            tar_url);
+    goto cleanup;
+  }
+
+  rc = run_cmd((char *const[]){(char *)tar_cmd, "-xzf", tar_path, "-C", tmpdir,
+                               NULL});
+  if (rc != 0 || access(mk_path, R_OK) != 0) {
+    fprintf(stderr, CLR_RED ":: Error: Failed to extract release archive.\n"
+                            CLR_RESET);
+    if (rc != -2)
+      rc = -1;
+    goto cleanup;
+  }
+
+  if (is_paczen_pacman_managed() && have_cmd("makepkg") &&
+      have_cmd("sha256sum")) {
+    char sum_out[256] = "";
+    int src_rc = -1;
+    if (capture_cmd_output_timeout(
+            (char *const[]){"sha256sum", tar_path, NULL}, sum_out,
+            sizeof(sum_out), &src_rc, 10) > 64 &&
+        src_rc == 0) {
+      sum_out[64] = '\0';
+      char src_pb[PATH_MAX], dst_pb[PATH_MAX];
+      snprintf(src_pb, sizeof(src_pb), "%s/packaging/paczen/PKGBUILD", src_dir);
+      snprintf(dst_pb, sizeof(dst_pb), "%s/PKGBUILD", tmpdir);
+      if (write_verified_pkgbuild(src_pb, dst_pb, latest_ver, sum_out) == 0) {
+        if (acquire_sudo() != 0) {
+          rc = -1;
+          goto cleanup;
+        }
+        rc = run_cmd_in_dir(
+            tmpdir, (char *const[]){"makepkg", "-si", "--noconfirm", NULL});
+        if (rc == 0) {
+          printf(CLR_GREEN "[✓] Self-updated paczen %s -> %s (pacman package).\n"
+                           CLR_RESET,
+                 UPGRADE_VERSION, latest_ver);
+        }
+        goto cleanup;
+      }
+    }
+  }
+
+  rc = run_cmd((char *const[]){"make", "-C", src_dir, NULL});
+  if (rc != 0) {
+    fprintf(stderr, CLR_RED ":: Error: Failed to compile paczen %s.\n"
+                            CLR_RESET,
+            latest_ver);
+    goto cleanup;
+  }
+
+  char prefix[PATH_MAX];
+  detect_self_prefix(self_exe, prefix, sizeof(prefix));
+  if (strcmp(prefix, "/usr") == 0)
+    snprintf(prefix, sizeof(prefix), "/usr/local");
+
+  char prefix_arg[PATH_MAX + 16];
+  snprintf(prefix_arg, sizeof(prefix_arg), "PREFIX=%s", prefix);
+
+  if (access(prefix, W_OK) == 0) {
+    rc = run_cmd(
+        (char *const[]){"make", "-C", src_dir, prefix_arg, "install", NULL});
+  } else {
+    if (acquire_sudo() != 0) {
+      rc = -1;
+      goto cleanup;
+    }
+    rc = run_cmd((char *const[]){"sudo", "make", "-C", src_dir, prefix_arg,
+                                 "install", NULL});
+  }
+
+  if (rc == 0) {
+    printf(CLR_GREEN "[✓] Self-updated paczen %s -> %s (%s/bin/paczen).\n"
+                     CLR_RESET,
+           UPGRADE_VERSION, latest_ver, prefix);
+  }
+
+cleanup:
+  if (have_cmd("rm")) {
+    char dummy[64];
+    int rm_rc = 0;
+    (void)capture_cmd_output_timeout(
+        (char *const[]){"rm", "-rf", tmpdir, NULL}, dummy, sizeof(dummy),
+        &rm_rc, 10);
+  }
+  return rc == 0 ? 1 : rc;
+}

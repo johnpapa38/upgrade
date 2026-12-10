@@ -30,7 +30,7 @@
 #include <time.h>
 #include <unistd.h>
 
-#define UPGRADE_VERSION "3.4.0"
+#define UPGRADE_VERSION "3.5.0"
 
 // ANSI escape sequences for terminal color output
 #define CLR_CYAN "\033[1;36m"
@@ -137,6 +137,7 @@ struct upgrade_cfg {
   int restart_services;
   int apply_firmware;
   int notify;
+  int skip_self_update;
 };
 
 // ---- util.c -----------------------------------------------------------------
@@ -189,6 +190,11 @@ int check_network_online(void);
 void check_mirrorlist_health(int check_only);
 int refresh_mirrors_if_needed(int force);
 int detect_pending_keyrings(struct str_vec *out);
+int parse_github_release_tag(const char *json, char *ver_out, size_t ver_sz);
+int detect_self_prefix(const char *self_exe, char *prefix_out,
+                       size_t prefix_sz);
+int is_paczen_pacman_managed(void);
+int self_update_paczen(const char *self_exe, int check_only, int explicit_cmd);
 time_t parse_rfc2822_date(const char *s);
 int extract_xml_tag(const char *start, const char *end, const char *open_tag,
                     const char *close_tag, char *out, size_t out_sz);

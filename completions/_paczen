@@ -8,6 +8,8 @@ _arguments -s \
   '(-r --reboot --no-reboot)--no-reboot[Never prompt or reboot after upgrade]' \
   '--reboot-delay=[Countdown seconds before auto-reboot]:seconds:(0 5 10 15 30 60)' \
   '--cancel-reboot[Cancel a previously scheduled reboot]' \
+  '--self-update[Update paczen itself from latest GitHub release]' \
+  '--no-self-update[Skip automatic self-update on source installs]' \
   '--firmware[Refresh and apply LVFS firmware updates on AC power]' \
   '--no-firmware[Skip LVFS firmware updates]' \
   '--refresh-mirrors[Force mirrorlist refresh via reflector]' \

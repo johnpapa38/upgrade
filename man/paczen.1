@@ -1,4 +1,4 @@
-.TH PACZEN 1 "2026-12-10" "paczen 3.4.0" "User Commands"
+.TH PACZEN 1 "2026-12-10" "paczen 3.5.0" "User Commands"
 .SH NAME
 paczen, up \- zero-stress Arch Linux system updater, self-healer, and health auditor
 .SH SYNOPSIS
@@ -79,6 +79,22 @@ Countdown duration in seconds (0\-300, default 15) before an automatic reboot.
 .B \-\-cancel\-reboot
 Cancel a previously scheduled reboot via
 .BR "shutdown \-c" .
+.TP
+.BR \-\-self\-update ", " \-\-no\-self\-update
+Check GitHub Releases for a newer
+.B paczen
+version and build/install it automatically (via
+.B makepkg \-si
+when tracked by pacman, or
+.B make install
+into the active prefix for source installs). Source installs also check and
+self-update automatically during normal
+.B up
+runs unless
+.B \-\-no\-self\-update
+or
+.B "self_update = no"
+is configured.
 .TP
 .BR \-\-firmware ", " \-\-no\-firmware
 Refresh and apply pending LVFS firmware updates via

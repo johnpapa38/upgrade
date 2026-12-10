@@ -1,6 +1,6 @@
 # Maintainer: johnpapa38 <johnpapa38@users.noreply.github.com>
 pkgname=paczen
-pkgver=3.4.0
+pkgver=3.5.0
 pkgrel=1
 pkgdesc="Zero-stress Arch updater, self-healer & health auditor (repos, AUR, Flatpak, Snap, boot & reboot) via 'paczen' / 'up'"
 arch=('x86_64' 'aarch64')

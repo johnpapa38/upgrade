@@ -8,6 +8,8 @@ for cmd in paczen up
   complete -c $cmd -l no-reboot -d 'Never prompt or reboot after upgrade'
   complete -c $cmd -l reboot-delay -d 'Countdown seconds before auto-reboot'
   complete -c $cmd -l cancel-reboot -d 'Cancel a previously scheduled reboot'
+  complete -c $cmd -l self-update -d 'Update paczen itself from latest GitHub release'
+  complete -c $cmd -l no-self-update -d 'Skip automatic self-update on source installs'
   complete -c $cmd -l firmware -d 'Refresh and apply LVFS firmware updates on AC power'
   complete -c $cmd -l no-firmware -d 'Skip LVFS firmware updates'
   complete -c $cmd -l refresh-mirrors -d 'Force mirrorlist refresh via reflector'

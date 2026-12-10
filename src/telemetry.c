@@ -1673,7 +1673,7 @@ int self_update_paczen(const char *self_exe, int check_only, int explicit_cmd) {
     return -1;
   }
 
-  char tar_url[256], tar_path[PATH_MAX], src_dir[PATH_MAX], mk_path[PATH_MAX];
+  char tar_url[256], tar_path[256], src_dir[256], mk_path[PATH_MAX];
   snprintf(tar_url, sizeof(tar_url),
            "https://github.com/johnpapa38/paczen/archive/refs/tags/v%s.tar.gz",
            latest_ver);

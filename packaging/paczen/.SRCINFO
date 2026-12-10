@@ -1,6 +1,6 @@
 pkgbase = paczen
 	pkgdesc = Zero-stress Arch updater, self-healer & health auditor (repos, AUR, Flatpak, Snap, boot & reboot) via 'paczen' / 'up'
-	pkgver = 3.4.0
+	pkgver = 3.5.0
 	pkgrel = 1
 	url = https://github.com/johnpapa38/paczen
 	arch = x86_64
@@ -30,7 +30,7 @@ pkgbase = paczen
 	conflicts = arch-up
 	conflicts = up
 	replaces = arch-up
-	source = paczen-3.4.0.tar.gz::https://github.com/johnpapa38/paczen/archive/refs/tags/v3.4.0.tar.gz
-	sha256sums = f0d86a06bee7da4edf57fec249f7f44c0ef690b242ee43ef95debfc0890da6fc
+	source = paczen-3.5.0.tar.gz::https://github.com/johnpapa38/paczen/archive/refs/tags/v3.5.0.tar.gz
+	sha256sums = 1baa220b251b5195a300609b22a6acb1cc9a4279835c0cb0deeb649bc1f6019f
 
 pkgname = paczen

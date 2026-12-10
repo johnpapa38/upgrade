@@ -28,7 +28,7 @@ provides=('paczen' 'arch-up')
 conflicts=('paczen-git' 'arch-up' 'up')
 replaces=('arch-up')
 source=("$pkgname-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz")
-sha256sums=('f0d86a06bee7da4edf57fec249f7f44c0ef690b242ee43ef95debfc0890da6fc')
+sha256sums=('1baa220b251b5195a300609b22a6acb1cc9a4279835c0cb0deeb649bc1f6019f')
 
 build() {
   cd "paczen-$pkgver"

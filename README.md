@@ -121,7 +121,7 @@ color = auto            # auto | always | never
 
 CLI flags always override config file settings. Exit codes: `0` healthy, `1` upgrade failed/aborted, `2` upgrade succeeded with post-check health warnings.
 
-Run `make test` to execute the sanitizer-enabled unit tests.
+Run `make test` to execute the sanitizer-enabled C unit and CLI integration tests.
 
 Run it as your **normal user**, not as root and not with `sudo paczen`. AUR helpers and `makepkg` refuse to build as root. `paczen` / `up` asks for `sudo` once and keeps it alive for the steps that need it.
 

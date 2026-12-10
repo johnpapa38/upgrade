@@ -1,4 +1,5 @@
-completions/* linguist-vendored
-packaging/** linguist-vendored
-man/* linguist-vendored
-Makefile linguist-vendored
+completions/* linguist-vendored=true
+packaging/*/* linguist-vendored=true
+packaging/** linguist-vendored=true
+man/* linguist-vendored=true
+Makefile linguist-vendored=true
